@@ -1,0 +1,74 @@
+// Fixed synthetic role capture fixture. Every phase forces a window completion;
+// actual source updates may be much smaller than the authored viewport.
+class CaptureProbe extends Window {
+    var primary,fore,bg,sprite,msg,cover,replacement,layers,burst=0;
+    function make(parent,name,type,x,y,w,h,color) {
+        var l=new Layer(this,parent);layers.add(l);l.name=name;l.type=type;
+        l.face=type==ltOpaque?dfOpaque:dfAlpha;
+        l.hasImage=true;l.imageWidth=w;l.imageHeight=h;l.setSize(w,h);l.setPos(x,y);
+        l.fillRect(0,0,w,h,color);l.visible=true;return l;
+    }
+    function CaptureProbe() {
+        super.Window();layers=[];
+        primary=new Layer(this,null);primary.name="primary";primary.type=ltOpaque;
+        primary.imageWidth=1280;primary.imageHeight=720;primary.setSize(1280,720);
+        primary.fillRect(0,0,1280,720,0x102030);
+        innerWidth=1280;innerHeight=720;
+        fore=new Layer(this,primary);layers.add(fore);fore.name="fore";fore.type=ltBinder;
+        fore.hasImage=false;fore.setSize(1280,720);fore.visible=true;
+        bg=make(fore,"bg",ltOpaque,0,0,1280,720,0x203040);
+        sprite=make(fore,"charA",ltAlpha,1200,100,120,80,0x80cc4020);
+        // Larger backing image extends beyond display rect at right edge.
+        sprite.setSize(80,80);
+        msg=make(fore,"message0",ltAlpha,50,500,650,100,0x00000000);
+        msg.fillRect(0,0,20,20,0xffff0000);
+        cover=make(fore,"bg_overlay",ltOpaque,50,500,20,20,0x38a060);
+        cover.visible=false;visible=true;update();
+    }
+    function onKeyDown(key,shift) {
+        if(key==65) {msg.fillRect(10,10,6,8,0xff00ff00);}
+        if(key==66) {msg.fillRect(10,10,6,8,0xffff0000);}
+        if(key==67) {sprite.fillRect(90,10,8,8,0xff0000ff);}
+        if(key==68) {sprite.fillRect(90,10,8,8,0x80cc4020);}
+        if(key==69) {cover.visible=!cover.visible;}
+        if(key==70) {msg.name="charRenamed";}
+        if(key==71) {msg.name="message0";}
+        if(key==72) {bg.fillRect(100,100,4,4,0x607080);}
+        if(key==73) {bg.fillRect(100,100,4,4,0x203040);}
+        if(key==74) {sprite.setPos(1160,100);}
+        if(key==75) {sprite.setPos(1200,100);}
+        if(key==76) {msg.opacity=128;}
+        if(key==77) {msg.opacity=255;}
+        if(key==79) {
+            sprite.visible=false;
+            replacement=make(fore,"charA",ltAlpha,1200,100,120,80,0xff00ff00);
+            replacement.setSize(80,80);
+        }
+        if(key==80) {replacement.visible=false;sprite.visible=true;}
+        if(key==81) {primary.setSize(960,540);}
+        if(key==82) {primary.setSize(1280,720);}
+        if(key==78) {
+            // Fixed real TJS/UI animation. Window.update completes synchronously
+            // on the engine thread, exercising both capture and flat completion.
+            burst++;
+            var start=System.getTickCount();
+            for(var i=0;i<60;i++) {
+                msg.fillRect(40+(i%30)*8,25,5,7,0xff000000 | ((i*39533+burst)&0xffffff));
+                update();
+            }
+            var elapsed=System.getTickCount()-start;
+            // Binary timing/sequence marker: black/white thresholds are
+            // stable even under KRKR's fixed-point RGB blend rounding.
+            msg.fillRect(0,40,26,1,0xff000000);
+            for(var bit=0;bit<24;bit++) {
+                if(elapsed & (1<<bit)) msg.fillRect(bit,40,1,1,0xffffffff);
+            }
+            for(var bit=0;bit<2;bit++) {
+                if(burst & (1<<bit)) msg.fillRect(24+bit,40,1,1,0xffffffff);
+            }
+        }
+        update();
+    }
+}
+var captureProbe=new CaptureProbe();
+

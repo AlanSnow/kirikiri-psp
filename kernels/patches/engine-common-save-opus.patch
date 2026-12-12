@@ -1,0 +1,1044 @@
+diff --git a/core/media/sound/TVPWaveManager.cpp b/core/media/sound/TVPWaveManager.cpp
+--- a/core/media/sound/TVPWaveManager.cpp
++++ b/core/media/sound/TVPWaveManager.cpp
+@@ -13,6 +13,9 @@
+ #include "TVPWaveManager.h"
+ #include "TVPMsg.h"
+ #include "UtilStreams.h"
++#include "TVPStorage.h"
++#include "Platform.h"
++#include <cstring>
+ 
+ #include "RIFFWaveDecoder.h"
+ 
+@@ -55,6 +58,47 @@ void TVPUnregisterWaveDecoderCreator(tTVPWaveDecoderCreator* d)
+     }
+ }
+ //---------------------------------------------------------------------------
++#ifdef _KRKRSDL3_ANDROID
++extern tTVPWaveDecoder* TVPCreateAndroidIsoWaveDecoder(const ttstr& name);
++#endif
++
++// Only inspect standard container signatures after an ordinary decoder failure.
++// Use TVPCreateStream, so the installed game's normal storage/filter path is
++// respected. Never dump bytes or try to reverse an unknown/protected format.
++static ttstr TVPDetectMislabeledWave(const ttstr& storagename)
++{
++    const ttstr path = TVPGetPlacedPath(storagename);
++    if (path.IsEmpty())
++        return ttstr();
++    tTVPStreamHolder stream(path);
++    // Ogg fixed header (27 bytes), at most 255 lacing values, packet signature.
++    unsigned char header[27 + 255 + 8]{};
++    const auto n = stream->Read(header, sizeof(header));
++    ttstr extension;
++    if (n >= 27 && std::memcmp(header, "OggS", 4) == 0)
++    {
++        const unsigned packet = 27 + header[26];
++        if (header[4] == 0 && packet + 7 <= n &&
++                 header[packet] == 1 &&
++                 std::memcmp(header + packet + 1, "vorbis", 6) == 0)
++        {
++            extension = TJS_N(".ogg");
++        }
++    }
++    else if (n >= 12 && std::memcmp(header, "RIFF", 4) == 0 &&
++                        std::memcmp(header + 8, "WAVE", 4) == 0)
++    {
++        extension = TJS_N(".wav");
++    }
++    else if (n >= 8 && std::memcmp(header + 4, "ftyp", 4) == 0)
++    {
++#ifdef _KRKRSDL3_ANDROID
++        extension = TJS_N(".mp4");
++#endif
++    }
++    return extension;
++}
++
+ tTVPWaveDecoder* TVPCreateWaveDecoder(const ttstr& storagename)
+ {
+     // find a decoder and create its instance.
+@@ -65,18 +109,45 @@ tTVPWaveDecoder* TVPCreateWaveDecoder(const ttstr& storagename)
+     ttstr ext(TVPExtractStorageExt(storagename));
+     ext.ToLowerCase();
+ 
+-    // .wav first
+-    tTVPWaveDecoder* decoder = TVPWaveDecoderManager.Creators[0]->Create(storagename, ext);
+-    if (decoder)
+-        return decoder;
+-
+-    // other
+-    tjs_int i = (tjs_int)(TVPWaveDecoderManager.Creators.size() - 1);
+-    for (; i >= 1; i--)
++    const auto tryCreate = [&](const ttstr& extension) -> tTVPWaveDecoder*
+     {
+-        decoder = TVPWaveDecoderManager.Creators[i]->Create(storagename, ext);
++        // .wav first, then the registered plugin creators in reverse load order.
++        auto* decoder = TVPWaveDecoderManager.Creators[0]->Create(storagename, extension);
+         if (decoder)
+             return decoder;
++        for (auto i = TVPWaveDecoderManager.Creators.rbegin();
++             i != TVPWaveDecoderManager.Creators.rend() - 1; ++i)
++        {
++            decoder = (*i)->Create(storagename, extension);
++            if (decoder)
++                return decoder;
++        }
++        return nullptr;
++    };
++
++    if (auto* decoder = tryCreate(ext))
++        return decoder;
++
++    // The standard content may be mislabeled ".opus"; route only a
++    // positively recognized, supported format through its existing decoder.
++    if (ext == TJS_N(".opus"))
++    {
++        const ttstr detected = TVPDetectMislabeledWave(storagename);
++        if (!detected.IsEmpty())
++        {
++#ifdef _KRKRSDL3_ANDROID
++            if (detected == TJS_N(".mp4"))
++            {
++                if (auto* decoder = TVPCreateAndroidIsoWaveDecoder(storagename))
++                    return decoder;
++            }
++            else
++#endif
++            if (auto* decoder = tryCreate(detected))
++            {
++                return decoder;
++            }
++        }
+     }
+ 
+     TVPThrowExceptionMessage(TVPUnknownWaveFormat, storagename);
+diff --git a/core/script/tjsNativeStorages.cpp b/core/script/tjsNativeStorages.cpp
+--- a/core/script/tjsNativeStorages.cpp
++++ b/core/script/tjsNativeStorages.cpp
+@@ -4,6 +4,8 @@
+ #include "TVPStorage.h"
+ #include "TVPMsg.h"
+ #include "Platform.h"
++#include "PlatformFile.h"
++#include "TVPDebug.h"
+ #include "TextStream.h"
+ 
+ //---------------------------------------------------------------------------
+@@ -171,6 +173,44 @@ TJS_BEGIN_NATIVE_METHOD_DECL(/*func. name*/ setTextEncoding)
+ }
+ TJS_END_NATIVE_STATIC_METHOD_DECL(/*func. name*/ setTextEncoding)
+ //----------------------------------------------------------------------
++// fstat.dll used to attach these methods dynamically. They must remain
++// available to script finalizers even after TVPUnloadPlugins() has run.
++TJS_BEGIN_NATIVE_METHOD_DECL(deleteFile)
++{
++    if (numparams < 1)
++        return TJS_E_BADPARAMCOUNT;
++    // Never search an auto-path or turn an archive entry into a writable path.
++    const ttstr normalized = TVPNormalizeStorageName(*param[0]);
++    const ttstr file = TVPGetLocallyAccessibleName(normalized);
++    const bool removed = !file.IsEmpty() && TVPCheckExistentLocalFile(file) &&
++                         TVPDeleteFile(file.AsStdString());
++    if (removed)
++        TVPClearStorageCaches();
++    if (result)
++        *result = removed;
++    return TJS_S_OK;
++}
++TJS_END_NATIVE_STATIC_METHOD_DECL(deleteFile)
++//----------------------------------------------------------------------
++TJS_BEGIN_NATIVE_METHOD_DECL(moveFile)
++{
++    if (numparams < 2)
++        return TJS_E_BADPARAMCOUNT;
++    const ttstr from = TVPGetLocallyAccessibleName(TVPNormalizeStorageName(*param[0]));
++    const ttstr to = TVPGetLocallyAccessibleName(TVPNormalizeStorageName(*param[1]));
++    // Same-filesystem rename replaces an existing destination atomically.
++    // In contrast to the previous copy/delete sequence, failure leaves source intact.
++    const bool moved = !from.IsEmpty() && !to.IsEmpty() &&
++                       TVPCheckExistentLocalFile(from) &&
++                       TVPRenameFile(from.AsStdString(), to.AsStdString());
++    if (moved)
++        TVPClearStorageCaches();
++    if (result)
++        *result = moved;
++    return TJS_S_OK;
++}
++TJS_END_NATIVE_STATIC_METHOD_DECL(moveFile)
++//----------------------------------------------------------------------
+ TJS_END_NATIVE_MEMBERS
+ }
+ //---------------------------------------------------------------------------
+diff --git a/environ/android/android_iso_audio.cpp b/environ/android/android_iso_audio.cpp
+new file mode 100644
+--- /dev/null
++++ b/environ/android/android_iso_audio.cpp
+@@ -0,0 +1,459 @@
++#include "tjsCommHead.h"
++#include "TVPWaveManager.h"
++#include "TVPStorage.h"
++#include "Platform.h"
++
++#include <media/NdkMediaCodec.h>
++#include <media/NdkMediaExtractor.h>
++#include <media/NdkMediaFormat.h>
++#include <opus/opusfile.h>
++#include <opus/opus_multistream.h>
++
++#include <algorithm>
++#include <chrono>
++#include <cmath>
++#include <cstring>
++#include <limits>
++#include <memory>
++#include <mutex>
++#include <vector>
++#include <sys/mman.h>
++#include <unistd.h>
++#include <cerrno>
++
++// WaveSoundBuffer decoder for ordinary ISO-BMFF audio. The source is opened
++// through the same KiriKiri storage/filter API as other wave decoders. As with
++// the existing Android video player, an anonymous memory-backed descriptor
++// avoids invoking script/XP3 filters on MediaExtractor's foreign threads.
++// No file is extracted to disk; no protection or crypto API is used.
++namespace
++{
++class AndroidIsoWaveDecoder final : public tTVPWaveDecoder
++{
++    static constexpr size_t MaxSourceSize = 128u * 1024 * 1024;
++    static constexpr int64_t CodecWaitUs = 5000;
++    static constexpr int64_t SeekPrerollUs = 120000;
++    int SourceFd = -1;
++    AMediaExtractor* Extractor = nullptr;
++    AMediaCodec* Codec = nullptr;
++    OpusMSDecoder* SoftwareOpus = nullptr;
++    std::vector<uint8_t> Packet;
++    std::vector<int16_t> OpusPCM;
++    int64_t OpusTimestampOffsetSamples = 0;
++    bool CodecStarted = false;
++    tTVPWaveFormat Format{};
++    int64_t DurationUs = 0;
++    bool FormatLocked = false;
++    int64_t AacTimestampOffsetSamples = 0;
++    int32_t PcmEncoding = 2; // Android AudioFormat.ENCODING_PCM_16BIT
++    std::vector<int16_t> Pending;
++    size_t PendingOffset = 0;
++    uint64_t Position = 0;
++    uint64_t Target = 0;
++    bool WaitingForTarget = true;
++    bool InputEos = false;
++    bool OutputEos = false;
++    bool Failed = false;
++    std::mutex Mutex;
++
++    bool Error(const char* step, int status)
++    {
++        TVPConsoleLog("ISO audio: %s failed (%d)", step, status);
++        Failed = true;
++        return false;
++    }
++
++    void SetDuration()
++    {
++        if (DurationUs > 0)
++        {
++            Format.TotalTime = DurationUs / 1000;
++            Format.TotalSamples = static_cast<tjs_uint64>(
++                std::llround(static_cast<double>(DurationUs) * Format.SamplesPerSec / 1000000.0));
++        }
++    }
++
++    // Poll one input slot only when it is available. Every successful dequeue
++    // is matched with a queue; never advance the extractor without queueing.
++    bool Feed()
++    {
++        if (InputEos) return true;
++        const ssize_t idx = AMediaCodec_dequeueInputBuffer(Codec, 0);
++        if (idx == AMEDIACODEC_INFO_TRY_AGAIN_LATER) return true;
++        if (idx < 0) return Error("input dequeue", static_cast<int>(idx));
++        const int sampleTrack = AMediaExtractor_getSampleTrackIndex(Extractor);
++        if (sampleTrack < 0)
++        {
++            const auto st = AMediaCodec_queueInputBuffer(Codec, idx, 0, 0, 0,
++                                         AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM);
++            if (st != AMEDIA_OK) return Error("input EOS", st);
++            InputEos = true;
++            return true;
++        }
++        // Standard unencrypted audio only. Do not queue DRM samples as plaintext.
++        if (AMediaExtractor_getSampleFlags(Extractor) & AMEDIAEXTRACTOR_SAMPLE_FLAG_ENCRYPTED)
++            return Error("encrypted track unsupported", -1);
++        size_t capacity = 0;
++        uint8_t* buffer = AMediaCodec_getInputBuffer(Codec, idx, &capacity);
++        const ssize_t expected = AMediaExtractor_getSampleSize(Extractor);
++        if (!buffer || expected < 0 || static_cast<size_t>(expected) > capacity)
++            return Error("input size", -1);
++        const ssize_t n = AMediaExtractor_readSampleData(Extractor, buffer, capacity);
++        const int64_t pts = AMediaExtractor_getSampleTime(Extractor);
++        if (n != expected) return Error("sample read", -1);
++        const auto st = AMediaCodec_queueInputBuffer(Codec, idx, 0, n,
++                                    static_cast<uint64_t>(pts), 0);
++        if (st != AMEDIA_OK) return Error("input queue", st);
++        AMediaExtractor_advance(Extractor);
++        return true;
++    }
++
++    bool UpdateOutputFormat()
++    {
++        std::unique_ptr<AMediaFormat, decltype(&AMediaFormat_delete)> output(
++            AMediaCodec_getOutputFormat(Codec), AMediaFormat_delete);
++        if (!output) return Error("output format", -1);
++        int32_t rate = Format.SamplesPerSec, channels = Format.Channels, encoding = 2;
++        AMediaFormat_getInt32(output.get(), AMEDIAFORMAT_KEY_SAMPLE_RATE, &rate);
++        AMediaFormat_getInt32(output.get(), AMEDIAFORMAT_KEY_CHANNEL_COUNT, &channels);
++        AMediaFormat_getInt32(output.get(), AMEDIAFORMAT_KEY_PCM_ENCODING, &encoding);
++        if (rate <= 0 || channels <= 0 || channels > 8 || (encoding != 2 && encoding != 4))
++            return Error("unsupported PCM format", encoding);
++        // AAC SBR/PS can change the decoder's actual output sample rate and
++        // channels from the compressed track metadata. The engine format has
++        // not yet escaped Open() while we prime the first PCM.
++        if (FormatLocked && (rate != Format.SamplesPerSec || channels != Format.Channels))
++            return Error("PCM format changed after opening", -1);
++        if (!FormatLocked)
++        {
++            Format.SamplesPerSec = rate;
++            Format.Channels = channels;
++            SetDuration();
++        }
++        PcmEncoding = encoding;
++        return true;
++    }
++
++    bool QueuePCM(const int16_t* data, size_t frames, int64_t start)
++    {
++        size_t skip = 0;
++        if (WaitingForTarget)
++        {
++            const int64_t delta = static_cast<int64_t>(Target) - start;
++            if (delta >= static_cast<int64_t>(frames)) return true;
++            if (delta < -1) return Error("seek timestamp after target", -1);
++            skip = static_cast<size_t>(std::max<int64_t>(0, delta));
++            WaitingForTarget = false;
++        }
++        frames -= skip;
++        if (Format.TotalSamples > 0)
++        {
++            const uint64_t remain = Format.TotalSamples > Position ?
++                Format.TotalSamples - Position : 0;
++            frames = static_cast<size_t>(std::min<uint64_t>(frames, remain));
++        }
++        const auto* begin = data + skip * Format.Channels;
++        Pending.assign(begin, begin + frames * Format.Channels);
++        return true;
++    }
++
++    bool OpenSoftwareOpus(AMediaFormat* track, int32_t channels)
++    {
++        void* raw = nullptr;
++        size_t bytes = 0;
++        if (!AMediaFormat_getBuffer(track, "csd-0", &raw, &bytes) || !raw || bytes < 19)
++            return Error("missing Opus header", -1);
++        const auto* header = static_cast<const unsigned char*>(raw);
++        // Android's codec-specific data may append padding after OpusHead.
++        // Parse only the public standard identification header.
++        const size_t headerSize = header[18] == 0 ? 19 : 21 + header[9];
++        if (bytes < headerSize) return Error("short Opus header", -1);
++        OpusHead head{};
++        const int parsed = opus_head_parse(&head, header, headerSize);
++        if (parsed || head.channel_count != channels)
++            return Error("Opus header", parsed);
++        int status = OPUS_OK;
++        SoftwareOpus = opus_multistream_decoder_create(48000, channels,
++            head.stream_count, head.coupled_count, head.mapping, &status);
++        if (!SoftwareOpus || status != OPUS_OK) return Error("libopus create", status);
++        status = opus_multistream_decoder_ctl(SoftwareOpus, OPUS_SET_GAIN(head.output_gain));
++        if (status != OPUS_OK) return Error("libopus gain", status);
++        OpusPCM.resize(static_cast<size_t>(channels) * 5760);
++        const auto first = std::llround(static_cast<double>(AMediaExtractor_getSampleTime(Extractor))
++                                        * 48000.0 / 1000000.0);
++        // MP4 edit lists commonly expose a negative first PTS equal to the
++        // pre-skip. If not, account for the untrimmed initial decoder delay.
++        OpusTimestampOffsetSamples = std::max<int64_t>(0, first + head.pre_skip);
++        return true;
++    }
++
++    bool FillSoftwareOpus()
++    {
++        while (Pending.empty() && !OutputEos && !Failed)
++        {
++            if (AMediaExtractor_getSampleTrackIndex(Extractor) < 0)
++            {
++                OutputEos = true;
++                return false;
++            }
++            if (AMediaExtractor_getSampleFlags(Extractor) & AMEDIAEXTRACTOR_SAMPLE_FLAG_ENCRYPTED)
++                return Error("encrypted track unsupported", -1);
++            const ssize_t size = AMediaExtractor_getSampleSize(Extractor);
++            if (size <= 0 || size > 256 * 1024)
++                return Error("Opus packet size", -1);
++            Packet.resize(static_cast<size_t>(size));
++            const int64_t pts = AMediaExtractor_getSampleTime(Extractor);
++            if (AMediaExtractor_readSampleData(Extractor, Packet.data(), Packet.size()) != size)
++                return Error("Opus sample read", -1);
++            const int got = opus_multistream_decode(SoftwareOpus, Packet.data(),
++                static_cast<opus_int32>(size), OpusPCM.data(), 5760, 0);
++            if (got < 0) return Error("libopus decode", got);
++            AMediaExtractor_advance(Extractor);
++            const int64_t start = std::llround(static_cast<double>(pts) * 48000.0 / 1000000.0)
++                                  - OpusTimestampOffsetSamples;
++            if (!QueuePCM(OpusPCM.data(), got, start)) return false;
++        }
++        return !Pending.empty();
++    }
++
++    // Decode one nonempty PCM block. A timestamp is used only to align the
++    // first block after seek; subsequent samples remain on a contiguous PCM
++    // timeline. This avoids cumulative rounding in microsecond timestamps.
++    bool Fill()
++    {
++        Pending.clear();
++        PendingOffset = 0;
++        if (Failed || OutputEos) return false;
++        if (SoftwareOpus) return FillSoftwareOpus();
++        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
++        while (!OutputEos && !Failed)
++        {
++            if (!Feed()) return false;
++            AMediaCodecBufferInfo info{};
++            const ssize_t idx = AMediaCodec_dequeueOutputBuffer(Codec, &info, CodecWaitUs);
++            if (idx == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED)
++            {
++                if (!UpdateOutputFormat()) return false;
++            }
++            else if (idx >= 0)
++            {
++                const bool eos = (info.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) != 0;
++                bool ok = true;
++                if (!(info.flags & AMEDIACODEC_BUFFER_FLAG_CODEC_CONFIG) && info.size > 0)
++                {
++                    size_t capacity = 0;
++                    const uint8_t* data = AMediaCodec_getOutputBuffer(Codec, idx, &capacity);
++                    const size_t bytesPerSample = PcmEncoding == 4 ? 4 : 2;
++                    const size_t frameBytes = bytesPerSample * Format.Channels;
++                    if (!data || info.offset < 0 || info.size < 0 ||
++                        static_cast<size_t>(info.offset) > capacity ||
++                        static_cast<size_t>(info.size) > capacity - info.offset ||
++                        static_cast<size_t>(info.size) % frameBytes)
++                    {
++                        ok = Error("output size", -1);
++                    }
++                    else
++                    {
++                        data += info.offset;
++                        const size_t frames = info.size / frameBytes;
++                        const int64_t timestamp = std::llround(
++                            static_cast<double>(info.presentationTimeUs) *
++                            Format.SamplesPerSec / 1000000.0);
++                        // Some AAC implementations output the first audible
++                        // packet at a positive timestamp; the wave buffer's
++                        // timeline is relative to its first audible sample.
++                        if (!FormatLocked && WaitingForTarget && Target == 0 && timestamp > 0)
++                            AacTimestampOffsetSamples = timestamp;
++                        const int64_t start = timestamp - AacTimestampOffsetSamples;
++                        std::vector<int16_t> decoded(frames * Format.Channels);
++                        if (PcmEncoding == 2)
++                            std::memcpy(decoded.data(), data, decoded.size() * sizeof(int16_t));
++                        else
++                        {
++                            for (size_t i = 0; i < decoded.size(); ++i)
++                            {
++                                float value;
++                                std::memcpy(&value, data + i * sizeof(value), sizeof(value));
++                                if (!std::isfinite(value)) value = 0;
++                                decoded[i] = static_cast<int16_t>(
++                                    std::lround(std::clamp(value, -1.0f, 1.0f) * 32767.0f));
++                            }
++                        }
++                        ok = QueuePCM(decoded.data(), frames, start);
++                    }
++                }
++                const auto status = AMediaCodec_releaseOutputBuffer(Codec, idx, false);
++                if (status != AMEDIA_OK) return Error("output release", status);
++                if (!ok) return false;
++                if (eos) OutputEos = true;
++                if (!Pending.empty()) return true;
++            }
++            else if (idx != AMEDIACODEC_INFO_TRY_AGAIN_LATER &&
++                     idx != AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED)
++                return Error("output dequeue", static_cast<int>(idx));
++
++            if (std::chrono::steady_clock::now() >= deadline)
++                return Error("decode timeout", -1);
++        }
++        return false;
++    }
++
++public:
++    ~AndroidIsoWaveDecoder() override
++    {
++        if (SoftwareOpus) opus_multistream_decoder_destroy(SoftwareOpus);
++        if (Codec)
++        {
++            if (CodecStarted) AMediaCodec_stop(Codec);
++            AMediaCodec_delete(Codec);
++        }
++        if (Extractor) AMediaExtractor_delete(Extractor);
++        if (SourceFd >= 0) close(SourceFd);
++    }
++
++    bool Open(const ttstr& name)
++    {
++        std::unique_ptr<tTJSBinaryStream> stream(TVPCreateStream(name, TJS_BS_READ));
++        if (!stream) return false;
++        const auto size = stream->GetSize();
++        if (!size || size > MaxSourceSize)
++            return Error("source size outside limit", -1);
++        SourceFd = memfd_create("krkr_iso_audio", MFD_CLOEXEC);
++        if (SourceFd < 0) return Error("anonymous media allocation", errno);
++        // Copy the exact bytes returned by the ordinary storage interface to
++        // an anonymous descriptor (not a persistent file). Use bounded chunks.
++        stream->SetPosition(0);
++        std::vector<uint8_t> chunk(64 * 1024);
++        tjs_uint64 remaining = size;
++        while (remaining)
++        {
++            const auto n = static_cast<tjs_uint>(std::min<tjs_uint64>(chunk.size(), remaining));
++            stream->ReadBuffer(chunk.data(), n);
++            size_t written = 0;
++            while (written < n)
++            {
++                const ssize_t count = write(SourceFd, chunk.data() + written, n - written);
++                if (count < 0 && errno == EINTR) continue;
++                if (count <= 0) return Error("anonymous media write", errno);
++                written += count;
++            }
++            remaining -= n;
++        }
++        stream.reset();
++        Extractor = AMediaExtractor_new();
++        if (!Extractor) return Error("extractor allocation", -1);
++        auto status = AMediaExtractor_setDataSourceFd(Extractor, SourceFd, 0, size);
++        if (status != AMEDIA_OK) return Error("extractor open", status);
++
++        std::string mime;
++        int32_t rate = 0, channels = 0;
++        for (size_t i = 0; i < AMediaExtractor_getTrackCount(Extractor); ++i)
++        {
++            std::unique_ptr<AMediaFormat, decltype(&AMediaFormat_delete)> track(
++                AMediaExtractor_getTrackFormat(Extractor, i), AMediaFormat_delete);
++            const char* type = nullptr;
++            if (!track || !AMediaFormat_getString(track.get(), AMEDIAFORMAT_KEY_MIME, &type) ||
++                !type || std::strncmp(type, "audio/", 6)) continue;
++            // Only conventional Opus/AAC audio in a recognized ISO container.
++            if (strcmp(type, "audio/opus") && strcmp(type, "audio/mp4a-latm"))
++                continue;
++            if (!AMediaFormat_getInt32(track.get(), AMEDIAFORMAT_KEY_SAMPLE_RATE, &rate) ||
++                !AMediaFormat_getInt32(track.get(), AMEDIAFORMAT_KEY_CHANNEL_COUNT, &channels) ||
++                rate <= 0 || channels <= 0 || channels > 8) continue;
++            AMediaFormat_getInt64(track.get(), AMEDIAFORMAT_KEY_DURATION, &DurationUs);
++            mime = type;
++            status = AMediaExtractor_selectTrack(Extractor, i);
++            if (status != AMEDIA_OK) return Error("track selection", status);
++            if (mime == "audio/opus")
++            {
++                if (rate != 48000 || !OpenSoftwareOpus(track.get(), channels))
++                    return false;
++                break;
++            }
++            Codec = AMediaCodec_createDecoderByType(mime.c_str());
++            if (!Codec) return Error("decoder creation", -1);
++            AMediaFormat_setInt32(track.get(), AMEDIAFORMAT_KEY_PCM_ENCODING, 2);
++            status = AMediaCodec_configure(Codec, track.get(), nullptr, nullptr, 0);
++            if (status != AMEDIA_OK) return Error("codec configure", status);
++            status = AMediaCodec_start(Codec);
++            if (status != AMEDIA_OK) return Error("codec start", status);
++            CodecStarted = true;
++            break;
++        }
++        if (!CodecStarted && !SoftwareOpus) return Error("no supported audio track", -1);
++        Format.SamplesPerSec = rate;
++        Format.Channels = channels;
++        Format.BitsPerSample = 16;
++        Format.BytesPerSample = 2;
++        Format.IsFloat = false;
++        Format.Seekable = true;
++        Format.SpeakerConfig = 0;
++        SetDuration();
++        // Validate actual PCM output before announcing that this decoder opened.
++        if (!Fill()) return false;
++        FormatLocked = true;
++        return true;
++    }
++
++    void GetFormat(tTVPWaveFormat& format) override { format = Format; }
++    bool Render(void* output, tjs_uint count, tjs_uint& rendered) override
++    {
++        std::lock_guard<std::mutex> lock(Mutex);
++        rendered = 0;
++        auto* dst = static_cast<int16_t*>(output);
++        while (rendered < count)
++        {
++            if (Format.TotalSamples && Position >= Format.TotalSamples) return false;
++            if (PendingOffset == Pending.size() && !Fill()) return false;
++            const size_t available = (Pending.size() - PendingOffset) / Format.Channels;
++            const size_t frames = std::min<size_t>(count - rendered, available);
++            const size_t samples = frames * Format.Channels;
++            std::memcpy(dst, Pending.data() + PendingOffset, samples * sizeof(int16_t));
++            dst += samples;
++            PendingOffset += samples;
++            rendered += static_cast<tjs_uint>(frames);
++            Position += frames;
++        }
++        return true;
++    }
++
++    bool SetPosition(tjs_uint64 sample) override
++    {
++        std::lock_guard<std::mutex> lock(Mutex);
++        if (Failed || (Format.TotalSamples && sample > Format.TotalSamples)) return false;
++        if (sample > static_cast<uint64_t>(std::numeric_limits<int64_t>::max() / 1000000))
++            return false;
++        if (sample == Position) return true;
++        const int64_t us = static_cast<int64_t>(sample * 1000000 / Format.SamplesPerSec) +
++            (OpusTimestampOffsetSamples + AacTimestampOffsetSamples) * 1000000 /
++                Format.SamplesPerSec;
++        const auto status = AMediaExtractor_seekTo(Extractor, std::max<int64_t>(0, us - SeekPrerollUs),
++                                                   AMEDIAEXTRACTOR_SEEK_PREVIOUS_SYNC);
++        if (status != AMEDIA_OK) return Error("extractor seek", status);
++        if (SoftwareOpus)
++        {
++            const int reset = opus_multistream_decoder_ctl(SoftwareOpus, OPUS_RESET_STATE);
++            if (reset != OPUS_OK) return Error("libopus reset", reset);
++        }
++        else
++        {
++            const auto flush = AMediaCodec_flush(Codec);
++            if (flush != AMEDIA_OK) return Error("codec flush", flush);
++        }
++        Pending.clear();
++        PendingOffset = 0;
++        Position = Target = sample;
++        WaitingForTarget = true;
++        InputEos = OutputEos = false;
++        if (Format.TotalSamples && sample == Format.TotalSamples) return true;
++        return Fill();
++    }
++};
++}
++
++tTVPWaveDecoder* TVPCreateAndroidIsoWaveDecoder(const ttstr& name)
++{
++    auto decoder = std::make_unique<AndroidIsoWaveDecoder>();
++    if (!decoder->Open(name)) return nullptr;
++    return decoder.release();
++}
+diff --git a/plugins/fstat.cpp b/plugins/fstat.cpp
+--- a/plugins/fstat.cpp
++++ b/plugins/fstat.cpp
+@@ -337,35 +337,6 @@ public:
+         }
+     }
+ 
+-    /**
+-     * 吉里吉里のストレージ空間中の指定ファイルを削除する。
+-     * @param file 削除対象ファイル
+-     * @return 実際に削除されたら true
+-     * 実ファイルがある場合のみ削除されます
+-     */
+-    static bool deleteFile(const tjs_char* file)
+-    {
+-        bool r = false;
+-        ttstr filePlacedPath = TVPGetPlacedPath(file);
+-        if (!filePlacedPath.length())
+-            return r;
+-        ttstr filename(TVPGetLocallyAccessibleName(filePlacedPath));
+-        if (filename.length())
+-        {
+-            r = TVPDeleteFile(filename.AsStdString());
+-            if (!r)
+-            {
+-                TVPAddLog(ttstr(TJS_N("deleteFile : ")) + filename + TJS_N("Failed"));
+-            }
+-            else
+-            {
+-                // 削除に成功した場合はストレージキャッシュをクリア
+-                TVPClearStorageCaches();
+-            }
+-        }
+-        return r;
+-    }
+-
+     /**
+      * 吉里吉里のストレージ空間中の指定ファイルのサイズを変更する(切り捨てる)
+      * @param file ファイル
+@@ -381,36 +352,6 @@ public:
+         return TVPTruncateFile(path.AsStdString(), (size_t)size);
+     }
+ 
+-    /**
+-     * 指定ファイルを移動する。
+-     * @param fromFile 移動対象ファイル
+-     * @param toFile 移動先パス
+-     * @return 実際に移動されたら true
+-     * 移動対象ファイルが実在し、移動先パスにファイルが無い場合のみ移動されます
+-     */
+-    static bool moveFile(const tjs_char* from, const tjs_char* to)
+-    {
+-        bool r = false;
+-        const ttstr& fromFile(TVPGetLocallyAccessibleName(from));
+-        const ttstr& toFile(TVPGetLocallyAccessibleName(to));
+-        if (fromFile.length() && toFile.length())
+-        {
+-            const std::string& ff = fromFile.AsStdString();
+-            r = TVPCopyFile(ff, toFile.AsStdString());
+-            TVPDeleteFile(ff);
+-            if (!r)
+-            {
+-                ttstr mes;
+-                TVPAddLog(ttstr(TJS_N("moveFile : ")) + fromFile + ", " + toFile + TJS_N(" Failed"));
+-            }
+-            else
+-            {
+-                TVPClearStorageCaches();
+-            }
+-        }
+-        return r;
+-    }
+-
+     static tjs_error dirtree(tTJSVariant* result,
+                              tjs_int numparams,
+                              tTJSVariant** param,
+@@ -979,9 +920,8 @@ NCB_ATTACH_CLASS(StoragesFstat, Storages)
+     NCB_METHOD(getLastModifiedFileTime);
+     NCB_METHOD(setLastModifiedFileTime);
+     NCB_METHOD(exportFile);
+-    NCB_METHOD(deleteFile);
++    // deleteFile and moveFile are permanent Storages native methods.
+     NCB_METHOD(truncateFile);
+-    NCB_METHOD(moveFile);
+     NCB_METHOD(dirlist);
+     NCB_METHOD(dirlistEx);
+     RawCallback("dirtree", &Class::dirtree, TJS_STATICMEMBER);
+@@ -1042,6 +982,7 @@ static void PreUnregistCallback()
+ {
+     RELEASE(dateClass);
+     RELEASE(dateSetTime);
++    RELEASE(dateGetTime);
+ }
+ 
+ NCB_POST_REGIST_CALLBACK(PostRegistCallback);
+diff --git a/plugins/wuopus.cpp b/plugins/wuopus.cpp
+--- a/plugins/wuopus.cpp
++++ b/plugins/wuopus.cpp
+@@ -3,6 +3,10 @@
+ #include <stdio.h>
+ #include "TVPWaveManager.h"
+ #include "TVPStorage.h"
++#include "TVPDebug.h"
++#include "Platform.h"
++#include <memory>
++#include <limits>
+ 
+ #include "opus/opusfile.h"
+ 
+@@ -14,41 +18,68 @@ class OpusWaveDecoder : public tTVPWaveDecoder // decoder interface
+     OggOpusFile* InputFile;        // OggOpusFile instance
+     tTJSBinaryStream* InputStream; // input stream
+     tTVPWaveFormat Format;         // output PCM format
+-    opus_int16 *Buffer, *pBuffer;
+-    int BufferRemain; // in samples
+ 
+ private:
+     int static read_func(void* datasource, unsigned char* ptr, int size)
+     {
+         OpusWaveDecoder* decoder = (OpusWaveDecoder*)datasource;
+-        if (!decoder->InputStream)
++        if (!decoder->InputStream || size < 0)
+             return -1;
+-        return decoder->InputStream->Read(ptr, size);
++        try
++        {
++            return decoder->InputStream->Read(ptr, size);
++        }
++        catch (...)
++        {
++            // Never unwind a TJS exception through the callback/C library.
++            // libopusfile will report OP_EREAD to the caller.
++            return -1;
++        }
+     }
+     int static seek_func(void* datasource, opus_int64 offset, int whence)
+     {
+-        OpusWaveDecoder* decoder = (OpusWaveDecoder*)datasource;
+-        if (!decoder->InputStream)
++        auto* decoder = static_cast<OpusWaveDecoder*>(datasource);
++        auto* stream = decoder->InputStream;
++        if (!stream)
+             return -1;
+-
+-        tjs_uint64 result;
+-        int seek_type = TJS_BS_SEEK_SET;
+-
+-        switch (whence)
++        try
+         {
+-            case SEEK_SET:
+-                seek_type = TJS_BS_SEEK_SET;
+-                break;
+-            case SEEK_CUR:
+-                seek_type = TJS_BS_SEEK_CUR;
+-                break;
+-            case SEEK_END:
+-                seek_type = TJS_BS_SEEK_END;
+-                break;
++            tjs_uint64 base;
++            switch (whence)
++            {
++                case SEEK_SET: base = 0; break;
++                case SEEK_CUR: base = stream->GetPosition(); break;
++                case SEEK_END: base = stream->GetSize(); break;
++                default: return -1;
++            }
++            const auto limit = static_cast<tjs_uint64>(std::numeric_limits<opus_int64>::max());
++            if (base > limit)
++                return -1;
++            tjs_uint64 target;
++            if (offset < 0)
++            {
++                // Avoid negating INT64_MIN.
++                const auto delta = static_cast<tjs_uint64>(-(offset + 1)) + 1;
++                if (delta > base)
++                    return -1;
++                target = base - delta;
++            }
++            else
++            {
++                if (static_cast<tjs_uint64>(offset) > limit - base)
++                    return -1;
++                target = base + static_cast<tjs_uint64>(offset);
++            }
++            // XP3 streams return their unchanged position for rejected seeks.
++            // Do not tell opusfile that such a seek succeeded.
++            if (target > stream->GetSize())
++                return -1;
++            return stream->Seek(static_cast<tjs_int64>(target), TJS_BS_SEEK_SET) == target ? 0 : -1;
++        }
++        catch (...)
++        {
++            return -1;
+         }
+-
+-        result = decoder->InputStream->Seek(offset, seek_type);
+-        return 0;
+     }
+     int static close_func(void* datasource)
+     {
+@@ -64,11 +95,20 @@ private:
+         OpusWaveDecoder* decoder = (OpusWaveDecoder*)datasource;
+         if (!decoder->InputStream)
+             return EOF;
+-        return decoder->InputStream->GetPosition();
++        try
++        {
++            const auto pos = decoder->InputStream->GetPosition();
++            return pos <= static_cast<tjs_uint64>(std::numeric_limits<opus_int64>::max())
++                       ? static_cast<opus_int64>(pos) : -1;
++        }
++        catch (...)
++        {
++            return -1;
++        }
+     }
+ 
+ public:
+-    OpusWaveDecoder() : InputFile(nullptr), InputStream(nullptr), Buffer(nullptr) {}
++    OpusWaveDecoder() : InputFile(nullptr), InputStream(nullptr), Format{} {}
+     ~OpusWaveDecoder()
+     {
+         if (InputFile)
+@@ -80,21 +120,6 @@ public:
+         {
+             delete InputStream;
+         }
+-        if (Buffer)
+-        {
+-            delete[] Buffer;
+-        }
+-    }
+-
+-    int BufferRead(opus_int16* buf, int samples_to_read)
+-    {
+-        int res = std::min(BufferRemain, samples_to_read);
+-        memcpy(buf, pBuffer, res * Format.Channels * sizeof(opus_int16));
+-        pBuffer += res * Format.Channels;
+-        BufferRemain -= res;
+-        if (BufferRemain <= 0)
+-            pBuffer = nullptr;
+-        return res;
+     }
+ 
+ public:
+@@ -102,51 +127,40 @@ public:
+     virtual void GetFormat(tTVPWaveFormat& format) { format = Format; }
+     virtual bool Render(void* _buf, tjs_uint bufsamplelen, tjs_uint& rendered)
+     {
+-        // render output PCM
++        rendered = 0;
+         if (!InputFile)
+-            return false; // InputFile is yet not inited
+-        opus_int16* buf = (opus_int16*)_buf;
+-        int res;
+-        int pos = 0;               // decoded PCM (in sample)
+-        int remain = bufsamplelen; // remaining PCM (in sample)
+-
+-        while (remain)
++            return false;
++        auto* buf = static_cast<opus_int16*>(_buf);
++        unsigned holes = 0;
++        while (rendered < bufsamplelen)
+         {
+-            if (pBuffer)
++            // op_read internally retains any decoded samples beyond this request.
++            // Never copy a negative error code as a sample count.
++            const auto remaining = bufsamplelen - rendered;
++            const auto samples = std::min<tjs_uint>(remaining,
++                std::numeric_limits<int>::max() / Format.Channels);
++            int link = -1;
++            const int res = op_read(InputFile, buf, samples * Format.Channels, &link);
++            if (res == OP_HOLE && ++holes <= 16)
++                continue;
++            if (res < 0)
+             {
+-                res = BufferRead(buf, remain);
++                TVPConsoleLog("Opus decode failed (%d)", res);
++                return false;
+             }
+-            else if (remain >= 5760)
++            if (!res)
++                return false;
++            // The engine's PCM format cannot change across chained links.
++            if (op_channel_count(InputFile, link) != Format.Channels || res > samples)
+             {
+-                res = op_read(InputFile, buf, remain * Format.Channels,
+-                              nullptr); // decode via ov_read
++                TVPConsoleLog("Incompatible Opus channel count");
++                return false;
+             }
+-            else
++            holes = 0;
++            rendered += res;
++            buf += res * Format.Channels;
+-            {
+-                res = op_read(InputFile, Buffer, 5760 * Format.Channels, nullptr);
+-                if (res > remain)
+-                {
+-                    memcpy(buf, Buffer, remain * Format.Channels * sizeof(opus_int16));
+-                    BufferRemain = res - remain;
+-                    pBuffer = Buffer + remain * Format.Channels;
+-                    res = remain;
+-                }
+-                else
+-                {
+-                    memcpy(buf, Buffer, res * Format.Channels * sizeof(opus_int16));
+-                }
+-            }
+-            // if the decoding is not ready
+-            if (res <= 0)
+-                break;
+-            pos += res;
+-            remain -= res;
+-            buf += res * Format.Channels;
+         }
+-
+-        rendered = pos; // return rendered PCM samples
+-
+-        return !remain; // if the decoding is ended
++        return true;
+     }
+     virtual bool SetPosition(tjs_uint64 samplepos)
+     {
+@@ -154,7 +168,8 @@ public:
+         if (!InputFile)
+             return false;
+ 
+-        if (0 != op_pcm_seek(InputFile, samplepos))
++        if (samplepos > static_cast<tjs_uint64>(std::numeric_limits<opus_int64>::max()) ||
++            0 != op_pcm_seek(InputFile, static_cast<opus_int64>(samplepos)))
+         {
+             return false;
+         }
+@@ -178,7 +193,6 @@ public:
+         InputFile = op_open_callbacks(this, &callbacks, NULL, 0, &ret);
+         if (!InputFile)
+         {
+-            // error!
+             delete InputStream;
+             InputStream = NULL;
+             return false;
+@@ -188,9 +202,20 @@ public:
+         Format.BitsPerSample = 16;
+         Format.BytesPerSample = Format.BitsPerSample / 8;
+         Format.Channels = op_channel_count(InputFile, -1);
++        if (!Format.Channels || Format.Channels > 255)
++            return false;
++        // Validate seekable chained files before rendering, since the engine
++        // exposes only one interleaved PCM format for the lifetime of a decoder.
++        for (int i = 0; i < op_link_count(InputFile); ++i)
++        {
++            if (op_channel_count(InputFile, i) != Format.Channels)
++            {
++                return false;
++            }
++        }
+         Format.IsFloat = false;
+         Format.SamplesPerSec = 48000;
+-        Format.Seekable = op_seekable(InputFile) ? 0 : 2;
++        Format.Seekable = op_seekable(InputFile) != 0;
+         Format.SpeakerConfig = 0;
+         // 		Format.Signed = true;
+         // 		Format.BigEndian = false;
+@@ -201,9 +226,6 @@ public:
+         Format.TotalSamples = pcmtotal;
+         Format.TotalTime = pcmtotal * (1000.0 / 48000);
+ 
+-        Buffer = new opus_int16[Format.Channels * 5760]; // 120 ms in 48kHz
+-        BufferRemain = 0;
+-        pBuffer = nullptr;
+ 
+         return true;
+     }
+@@ -214,14 +236,10 @@ class OpusWaveDecoderCreator : public tTVPWaveDecoderCreator
+ public:
+     tTVPWaveDecoder* Create(const ttstr& storagename, const ttstr& extension)
+     {
+-        OpusWaveDecoder* decoder = nullptr;
+-        decoder = new OpusWaveDecoder();
++        auto decoder = std::make_unique<OpusWaveDecoder>();
+         if (!decoder->SetStream(storagename))
+-        {
+-            delete decoder;
+-            decoder = nullptr;
+-        }
+-        return decoder;
++            return nullptr;
++        return decoder.release();
+     }
+ };
+ //---------------------------------------------------------------------------
+@@ -232,4 +250,10 @@ static void _init()
+     TVPRegisterWaveDecoderCreator(&creator);
+ }
+ 
+-NCB_PRE_REGIST_CALLBACK(_init);
+\ No newline at end of file
++static void _uninit()
++{
++    TVPUnregisterWaveDecoderCreator(&creator);
++}
++
++NCB_PRE_REGIST_CALLBACK(_init);
++NCB_PRE_UNREGIST_CALLBACK(_uninit);
+\ No newline at end of file

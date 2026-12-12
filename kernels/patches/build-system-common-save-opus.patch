@@ -1,0 +1,12 @@
+diff --git a/cmake/cmake_environ.txt b/cmake/cmake_environ.txt
+index 5fef832..5ae9034 100644
+--- a/cmake/cmake_environ.txt
++++ b/cmake/cmake_environ.txt
+@@ -26,6 +26,7 @@ endif()
+ 
+ if(ANDROID)
+     list(APPEND KRKRSDL_ENVIRON_SRC ${KRKRSDL_ENVIRON_PATH}/android/android_core.cpp)
++    list(APPEND KRKRSDL_ENVIRON_SRC ${KRKRSDL_ENVIRON_PATH}/android/android_iso_audio.cpp)
+     list(APPEND KRKRSDL_ENVIRON_SRC ${KRKRSDL_ENVIRON_PATH}/unix/unix_file.cpp)
+     list(APPEND KRKRSDL_ENVIRON_SRC ${KRKRSDL_ENVIRON_PATH}/unix/unix_sysinfo.cpp)
+     list(APPEND KRKRSDL_ENVIRON_SRC ${KRKRSDL_ENVIRON_PATH}/sdl3/sdl3_file.cpp)

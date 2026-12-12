@@ -1,0 +1,116 @@
+--- a/vcpkg.json
++++ b/vcpkg.json
+@@ -1,49 +1,25 @@
+ {
+-    "dependencies": [
+-        "oniguruma",
+-        "zlib",
+-        {
+-            "name" : "ffmpeg",
+-            "platform": "!emscripten"
+-        },
+-        "libpng",
+-        "libwebp",
+-        "libjpeg-turbo",
+-        "libvorbis",
+-        "opusfile",
+-        "freetype",
+-        "plutovg",
++    "dependencies":  [
++                         "oniguruma",
++                         "zlib",
++                         "libpng",
++                         "libwebp",
++                         {
++                             "name":  "libjpeg-turbo",
++                             "features":  [
++                                              "turbojpeg"
++                                          ]
++                         },
++                         "libvorbis",
++                         "opusfile",
++                         "freetype",
++                         "plutovg",
++                         "sdl3",
++                         "sdl3-ttf",
++                         "glm"
++                     ],
++    "builtin-baseline":  "0e54c56a29db185d784a3afeb864b8ca822c1866",
++    "overrides":  [
+ 
+-        {
+-            "name": "sdl3",
+-            "features": ["vulkan"],
+-            "platform": "!ios & !osx"
+-        },
+-        {
+-            "name": "sdl3",
+-            "platform": "ios | osx"
+-        },
+-        "sdl3-ttf",
+-        "glm",
+-        {
+-            "name": "glad",
+-            "features": ["loader"],
+-            "platform": "windows | linux | osx"
+-        },
+-        {
+-            "name": "glad",
+-            "features": ["egl", "loader"],
+-            "platform": "android | emscripten | ios"
+-        },
+-        {
+-            "name": "vulkan",
+-            "platform": "windows | android"
+-        },
+-        {
+-            "name": "vulkan-headers",
+-            "platform": "linux"
+-        }
+-    ],
+-    "builtin-baseline": "8e8dfb4ba483886936ded5ca201b500b8d8b0096",
+-    "overrides": []
++                  ]
+ }
+--- a/vcpkg/triplets/arm64-android.cmake
++++ b/vcpkg/triplets/arm64-android.cmake
+@@ -2,8 +2,12 @@
+ set(VCPKG_CRT_LINKAGE static)
+ set(VCPKG_LIBRARY_LINKAGE static)
+ set(VCPKG_CMAKE_SYSTEM_NAME Android)
+-set(VCPKG_CMAKE_SYSTEM_VERSION 28)
++set(VCPKG_CMAKE_SYSTEM_VERSION 35)
+ set(VCPKG_MAKE_BUILD_TRIPLET "--host=aarch64-linux-android")
+ set(VCPKG_CMAKE_CONFIGURE_OPTIONS -DANDROID_ABI=arm64-v8a)
+ 
+-include(${CMAKE_CURRENT_LIST_DIR}/android-dynamic-libs.cmake)
+\ No newline at end of file
++include(${CMAKE_CURRENT_LIST_DIR}/android-dynamic-libs.cmake)
++# Avoid embedding the build account's home path in dependency assertions.
++set(VCPKG_C_FLAGS "-ffile-prefix-map=\"$ENV{VCPKG_ROOT}\"=vcpkg")
++set(VCPKG_CXX_FLAGS "${VCPKG_C_FLAGS}")
++set(VCPKG_DISABLE_COMPILER_TRACKING ON)
+--- /dev/null
++++ b/vcpkg/triplets/x64-vr-host.cmake
+@@ -0,0 +1,5 @@
++set(VCPKG_TARGET_ARCHITECTURE x64)
++set(VCPKG_CRT_LINKAGE static)
++set(VCPKG_LIBRARY_LINKAGE static)
++set(VCPKG_CMAKE_SYSTEM_NAME MinGW)
++set(VCPKG_DISABLE_COMPILER_TRACKING ON)
+--- a/cmake/cmake_main.txt
++++ b/cmake/cmake_main.txt
+@@ -278,4 +278,11 @@
+     set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/Res/DroidSansFallback.ttf PROPERTIES
+         MACOSX_PACKAGE_LOCATION Resources/Res)
+     target_sources(${PROJECT_NAME} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/Res/DroidSansFallback.ttf)
+-endif()
+\ No newline at end of file
++endif()
++
++if(ANDROID)
++    # This is the original Android SDL application, independently loaded in :classic.
++    set_target_properties(${PROJECT_NAME} PROPERTIES OUTPUT_NAME krkrsdl3_classic)
++    target_compile_options(${PROJECT_NAME} PRIVATE "-ffile-prefix-map=${CMAKE_CURRENT_SOURCE_DIR}=.")
++    target_link_options(${PROJECT_NAME} PRIVATE -Wl,--no-undefined)
++endif()

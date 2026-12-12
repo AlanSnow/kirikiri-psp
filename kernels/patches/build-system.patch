@@ -1,0 +1,189 @@
+diff --git a/cmake/cmake_main.txt b/cmake/cmake_main.txt
+--- a/cmake/cmake_main.txt
++++ b/cmake/cmake_main.txt
+@@ -278,4 +278,15 @@ elseif(IOS)
+     set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/Res/DroidSansFallback.ttf PROPERTIES
+         MACOSX_PACKAGE_LOCATION Resources/Res)
+     target_sources(${PROJECT_NAME} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/Res/DroidSansFallback.ttf)
+-endif()
+\ No newline at end of file
++endif()
++if(ANDROID)
++    target_sources(${PROJECT_NAME} PRIVATE ${KRKRSDL_ENVIRON_PATH}/android/VRHost.cpp)
++    target_compile_definitions(${PROJECT_NAME} PRIVATE KRKR_VR_HOST=1)
++    if(KRKR_CAPTURE_DIAGNOSTICS)
++        target_compile_definitions(${PROJECT_NAME} PRIVATE KRKR_CAPTURE_DIAGNOSTICS=1)
++    endif()
++    target_link_libraries(${PROJECT_NAME} PRIVATE jnigraphics log android aaudio)
++    target_compile_options(${PROJECT_NAME} PRIVATE "-ffile-prefix-map=${CMAKE_CURRENT_SOURCE_DIR}=.")
++    target_link_options(${PROJECT_NAME} PRIVATE -Wl,--no-undefined)
++    set_target_properties(${PROJECT_NAME} PROPERTIES OUTPUT_NAME krkrsdl3_vr)
++endif()
+diff --git a/tests/vr_smoke.cpp b/tests/vr_smoke.cpp
+new file mode 100644
+--- /dev/null
++++ b/tests/vr_smoke.cpp
+@@ -0,0 +1,58 @@
++// Standalone Android arm64 smoke runner, no Java Activity.
++// Build with -Wl,--export-dynamic so the embedded host callbacks in the
++// shared library use the test's snapshot state.
++#include "../cpp/environ/android/VRHost.cpp"
++#include <cstdio>
++int main(int argc,char** argv) {
++    if(argc!=2) return 2;
++    engine=std::thread(worker,std::string(argv[1]),1280,720);
++    {
++        std::unique_lock<std::mutex> lock(readyMutex);
++        if(!readyCv.wait_for(lock,std::chrono::seconds(15),[]{return ready;})||!started) {
++            fprintf(stderr,"VR_SMOKE_START_FAILED: %s\n",status.c_str()); lock.unlock();
++            stopEngine(); return 3;
++        }
++    }
++    std::array<uint64_t,3> before{};
++    bool ok=true, changedUI=true;
++    for(int i=0;i<5;i++) {
++        std::this_thread::sleep_for(std::chrono::milliseconds(450));
++        std::shared_ptr<const VRFrame> f;
++        {std::lock_guard<std::mutex> g(snapshotMutex); f=latest;}
++        if(!f) {fprintf(stderr,"VR_SMOKE_EMPTY\n");ok=false;break;}
++        int dirty=0;
++        printf("VR_SMOKE scene=%d %s\n",i,f->debug.c_str());
++        for(int r=0;r<3;r++) {
++            size_t nonzero=0;
++            for(size_t o=3;o<f->pixels[r].size();o+=4) if(f->pixels[r][o]) nonzero++;
++            if(i==0 || before[r]!=f->hash[r]) dirty|=1<<r;
++            printf("role=%d pixels=%zu hash=%016llx\n",r,nonzero,(unsigned long long)f->hash[r]);
++            if(nonzero==0) ok=false;
++            before[r]=f->hash[r];
++        }
++        printf("dirty=%d\n",dirty);fflush(stdout);
++        if(!(dirty&4)) changedUI=false;
++        queue({0,0.5f,0.85f,0});
++    }
++    stopEngine();
++    if(!ok||!changedUI) return 4;
++    // Ensure a stopped game can be opened again in the same native process.
++    {
++        std::lock_guard<std::mutex> g(snapshotMutex);latest.reset();
++    }
++    {std::lock_guard<std::mutex> g(readyMutex);ready=started=false;}
++    stop=false;
++    engine=std::thread(worker,std::string(argv[1]),1280,720);
++    {
++        std::unique_lock<std::mutex> lock(readyMutex);
++        if(!readyCv.wait_for(lock,std::chrono::seconds(15),[]{return ready;})||!started) {
++            fprintf(stderr,"VR_SMOKE_RESTART_FAILED: %s\n",status.c_str());
++            lock.unlock();stopEngine();return 5;
++        }
++    }
++    std::this_thread::sleep_for(std::chrono::milliseconds(350));
++    {std::lock_guard<std::mutex> g(snapshotMutex);ok=bool(latest);}
++    printf("VR_SMOKE restart=%s\n",ok?"ok":"failed");
++    stopEngine();
++    return ok?0:6;
++}
+\ No newline at end of file
+diff --git a/vcpkg.json b/vcpkg.json
+--- a/vcpkg.json
++++ b/vcpkg.json
+@@ -1,49 +1,25 @@
+ {
+-    "dependencies": [
+-        "oniguruma",
+-        "zlib",
+-        {
+-            "name" : "ffmpeg",
+-            "platform": "!emscripten"
+-        },
+-        "libpng",
+-        "libwebp",
+-        "libjpeg-turbo",
+-        "libvorbis",
+-        "opusfile",
+-        "freetype",
+-        "plutovg",
++    "dependencies":  [
++                         "oniguruma",
++                         "zlib",
++                         "libpng",
++                         "libwebp",
++                         {
++                             "name":  "libjpeg-turbo",
++                             "features":  [
++                                              "turbojpeg"
++                                          ]
++                         },
++                         "libvorbis",
++                         "opusfile",
++                         "freetype",
++                         "plutovg",
++                         "sdl3",
++                         "sdl3-ttf",
++                         "glm"
++                     ],
++    "builtin-baseline":  "0e54c56a29db185d784a3afeb864b8ca822c1866",
++    "overrides":  [
+ 
+-        {
+-            "name": "sdl3",
+-            "features": ["vulkan"],
+-            "platform": "!ios & !osx"
+-        },
+-        {
+-            "name": "sdl3",
+-            "platform": "ios | osx"
+-        },
+-        "sdl3-ttf",
+-        "glm",
+-        {
+-            "name": "glad",
+-            "features": ["loader"],
+-            "platform": "windows | linux | osx"
+-        },
+-        {
+-            "name": "glad",
+-            "features": ["egl", "loader"],
+-            "platform": "android | emscripten | ios"
+-        },
+-        {
+-            "name": "vulkan",
+-            "platform": "windows | android"
+-        },
+-        {
+-            "name": "vulkan-headers",
+-            "platform": "linux"
+-        }
+-    ],
+-    "builtin-baseline": "8e8dfb4ba483886936ded5ca201b500b8d8b0096",
+-    "overrides": []
++                  ]
+ }
+diff --git a/vcpkg/triplets/arm64-android.cmake b/vcpkg/triplets/arm64-android.cmake
+--- a/vcpkg/triplets/arm64-android.cmake
++++ b/vcpkg/triplets/arm64-android.cmake
+@@ -2,8 +2,12 @@ set(VCPKG_TARGET_ARCHITECTURE arm64)
+ set(VCPKG_CRT_LINKAGE static)
+ set(VCPKG_LIBRARY_LINKAGE static)
+ set(VCPKG_CMAKE_SYSTEM_NAME Android)
+-set(VCPKG_CMAKE_SYSTEM_VERSION 28)
++set(VCPKG_CMAKE_SYSTEM_VERSION 35)
+ set(VCPKG_MAKE_BUILD_TRIPLET "--host=aarch64-linux-android")
+ set(VCPKG_CMAKE_CONFIGURE_OPTIONS -DANDROID_ABI=arm64-v8a)
+ 
+-include(${CMAKE_CURRENT_LIST_DIR}/android-dynamic-libs.cmake)
+\ No newline at end of file
++include(${CMAKE_CURRENT_LIST_DIR}/android-dynamic-libs.cmake)
++# Avoid embedding the build account's home path in dependency assertions.
++set(VCPKG_C_FLAGS "-ffile-prefix-map=\"$ENV{VCPKG_ROOT}\"=vcpkg")
++set(VCPKG_CXX_FLAGS "${VCPKG_C_FLAGS}")
++set(VCPKG_DISABLE_COMPILER_TRACKING ON)
+diff --git a/vcpkg/triplets/x64-vr-host.cmake b/vcpkg/triplets/x64-vr-host.cmake
+new file mode 100644
+--- /dev/null
++++ b/vcpkg/triplets/x64-vr-host.cmake
+@@ -0,0 +1,5 @@
++set(VCPKG_TARGET_ARCHITECTURE x64)
++set(VCPKG_CRT_LINKAGE static)
++set(VCPKG_LIBRARY_LINKAGE static)
++set(VCPKG_CMAKE_SYSTEM_NAME MinGW)
++set(VCPKG_DISABLE_COMPILER_TRACKING ON)

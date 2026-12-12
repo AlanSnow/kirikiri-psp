@@ -1,0 +1,3078 @@
+diff --git a/core/main/TVPSystem.cpp b/core/main/TVPSystem.cpp
+--- a/core/main/TVPSystem.cpp
++++ b/core/main/TVPSystem.cpp
+@@ -1,5 +1,8 @@
+ ﻿#include "tjsCommHead.h"
+ #include "TVPSystem.h"
++#ifdef KRKR_VR_HOST
++#include "VRHost.h"
++#endif
+ 
+ #include "TVPScript.h"
+ #include "TVPDebug.h"
+@@ -92,6 +95,10 @@ bool TVPGetAsyncKeyState(tjs_uint keycode, bool getcurrent)
+     // otherwise, return whether the key is pushed during previous call of
+     // TVPGetAsyncKeyState at the same keycode.
+ 
++#ifdef KRKR_VR_HOST
++    if (VRHeadless() && VRGetAsyncKeyState(keycode, getcurrent)) return true;
++#endif
++
+     if (keycode >= VK_PAD_FIRST && keycode <= VK_PAD_LAST)
+     {
+         // JoyPad related keys are treated in DInputMgn.cpp
+diff --git a/core/render/LayerManager.cpp b/core/render/LayerManager.cpp
+--- a/core/render/LayerManager.cpp
++++ b/core/render/LayerManager.cpp
+@@ -21,6 +21,272 @@
+ #include "LayerTreeOwner.h"
+ 
+ #include "tjsNativeLayer.h"
++#ifdef KRKR_VR_HOST
++#include "VRHost.h"
++#include "VRCaptureRows.h"
++#include "RenderManager.h"
++#include <algorithm>
++#include <cctype>
++#include <cstring>
++#include <memory>
++#include <sstream>
++#include <cmath>
++#include <unordered_map>
++#include <functional>
++#include <iomanip>
++namespace {
++// Presented-space affine geometry. Pixel centers are shared by render and hit
++// testing; no author Rect, image, cache, TJS property or savedata is rewritten.
++struct VRPlacement {
++    tTVPRect authored{0,0,0,0};
++    double scale=1, dx=0, dy=0;
++    bool edited=false, descendants=false;
++    static int edge(double value) {
++        return int(std::ceil(std::clamp(value-0.5,-1.e8,1.e8)));
++    }
++    tTVPRect map(tTVPRect r) const {
++        return {edge(r.left*scale+dx),edge(r.top*scale+dy),
++                edge(r.right*scale+dx),edge(r.bottom*scale+dy)};
++    }
++    int sourceX(int x) const {return int(std::floor(std::clamp((x+0.5-dx)/scale,-1.e8,1.e8)));}
++    int sourceY(int y) const {return int(std::floor(std::clamp((y+0.5-dy)/scale,-1.e8,1.e8)));}
++    tTVPRect inverse(tTVPRect r) const {
++        if (r.is_empty()) return {0,0,0,0};
++        return {sourceX(r.left),sourceY(r.top),sourceX(r.right-1)+1,sourceY(r.bottom-1)+1};
++    }
++};
++// Stable authored identity. Hex-escaping every byte makes separators, empty
++// names, Unicode, and same-named siblings unambiguous. Rank by creation order
++// rather than painter order so a z-order change cannot swap edit assignments.
++std::string vrOriginalId(const std::string& parentId, const std::string& name, unsigned ordinal) {
++    static const char hex[]="0123456789abcdef";
++    std::string id=parentId+"/";
++    for(unsigned char c:name) {id+=hex[c>>4];id+=hex[c&15];}
++    return id+"#"+std::to_string(ordinal);
++}
++// JSON ASCII encoding keeps even supplementary characters correct through
++// JNI NewStringUTF (which expects modified UTF-8, not raw four-byte UTF-8).
++std::string vrJsonName(const std::string& utf8) {
++    std::ostringstream out;
++    const auto emit=[&](unsigned cp) {
++        if(cp>=32 && cp<127 && cp!='"' && cp!='\\') out<<char(cp);
++        else {
++            const auto u=[&](unsigned n){out<<"\\u"<<std::hex<<std::setw(4)<<std::setfill('0')<<n<<std::dec;};
++            if(cp<=0xffff) u(cp);
++            else {cp-=0x10000;u(0xd800+(cp>>10));u(0xdc00+(cp&1023));}
++        }
++    };
++    for(size_t i=0;i<utf8.size();) {
++        unsigned c=static_cast<unsigned char>(utf8[i++]);
++        if(c<128) {emit(c);continue;}
++        unsigned count=(c&0xe0)==0xc0?1:(c&0xf0)==0xe0?2:(c&0xf8)==0xf0?3:0;
++        unsigned cp=count ? c & ((1u<<(6-count))-1) : 0xfffd;
++        bool valid=count && i+count<=utf8.size();
++        if(valid) for(unsigned k=0;k<count;++k) {
++            unsigned b=static_cast<unsigned char>(utf8[i+k]);
++            if((b&0xc0)!=0x80) {valid=false;break;}
++            cp=(cp<<6)|(b&63);
++        }
++        if(valid) i+=count;
++        emit(valid && cp<=0x10ffff && !(cp>=0xd800 && cp<=0xdfff) ? cp:0xfffd);
++    }
++    return out.str();
++}
++// Kept on the engine thread, keyed ONLY by serialized identity (not pointers).
++// The ephemeral pointer map used during a completion never outlives the tree.
++thread_local std::unordered_map<unsigned long long,VRPlacement> vrPresented;
++thread_local bool vrPresentedActive=false;
++// Draw a whole top-level subtree using KiriKiri's normal child compositor into
++// an independent role canvas (CHAR may include overscan). Scratch texture is used for opaque
++// child-local drawing; its completed rectangle is blended into the role.
++class VRRoleDrawable final : public tTVPDrawable {
++public:
++    tTVPBaseTexture canvas, scratch;
++    int offsetX=0, offsetY=0, parentOpacity=255;
++    bool flatComposite;
++    // Optional capture-only affine adapter. The native subtree still draws in
++    // author coordinates; completed pixel blocks map into the presented stage.
++    bool affine=false, rawCopy=false;
++    VRPlacement placement;
++    tTVPRect stageClip{0,0,0,0};
++    int originX=0, originY=0;
++    tTVPLayerType groupType=ltAlpha;
++    using BlendFn=void(*)(iTVPBaseBitmap*,tTVPLayerType,tjs_int,tjs_int,iTVPBaseBitmap*,
++                          const tTVPRect&,tTVPLayerType,tjs_int,bool);
++    BlendFn nativeBlend=nullptr;
++    VRRoleDrawable(int w,int h,int role,bool flat=false,bool smallScratch=false):
++        canvas(w,h),scratch(smallScratch?1:w,smallScratch?1:h),flatComposite(flat) {
++        canvas.Fill(tTVPRect(0,0,w,h),role==0 ? 0xff000000u : 0u);
++    }
++    tTVPLayerType GetTargetLayerType() override {
++        return nativeBlend ? groupType : flatComposite ? ltOpaque : ltAlpha;
++    }
++    void setPlacement(const VRPlacement& p,int px,int py,const tTVPRect& clip) {
++        affine=true;placement=p;offsetX=px;offsetY=py;stageClip=clip;
++    }
++    tTVPBaseTexture* GetDrawTargetBitmap(const tTVPRect& r,tTVPRect& clip) override {
++        // The drawable contract permits a local clip, independent of r's origin.
++        // Draw/CopySelf use the returned clip coordinates, not r.left/top.
++        clip=tTVPRect(0,0,r.get_width(),r.get_height());
++        if(scratch.GetWidth()<clip.right || scratch.GetHeight()<clip.bottom)
++            scratch.SetSize(std::max<int>(scratch.GetWidth(),clip.right),
++                            std::max<int>(scratch.GetHeight(),clip.bottom),false);
++        scratch.Fill(clip,0);
++        return &scratch;
++    }
++    void DrawCompleted(const tTVPRect& dest,tTVPBaseTexture* src,const tTVPRect& clip,
++                       tTVPLayerType type,tjs_int opacity) override {
++        int x=dest.left+offsetX,y=dest.top+offsetY;
++        opacity=rawCopy ? 255 : (opacity*parentOpacity+127)/255;
++        if(!opacity) return;
++        tTVPRect srcClip=clip;
++        // Image offsets/explicit layer rectangles need not equal the backing
++        // image bounds. Never read or extend a nonexistent source pixel.
++        tTVPRect valid(0,0,src->GetWidth(),src->GetHeight());
++        if(!TVPIntersectRect(&srcClip,clip,valid)) return;
++        x+=srcClip.left-clip.left; y+=srcClip.top-clip.top;
++        if(affine) {
++            const tTVPRect sourceStage(x,y,x+srcClip.get_width(),y+srcClip.get_height());
++            tTVPRect mapped=placement.map(sourceStage),visible;
++            if(!TVPIntersectRect(&visible,mapped,stageClip)) return;
++            const tTVPRect canvasStage(originX,originY,
++                originX+int(canvas.GetWidth()),originY+int(canvas.GetHeight()));
++            if(!TVPIntersectRect(&visible,visible,canvasStage)) return;
++            const int vw=visible.get_width(),vh=visible.get_height();
++            // Identity/integer translation requires no allocation/resampling.
++            if(placement.scale==1 && placement.dx==std::floor(placement.dx) &&
++                placement.dy==std::floor(placement.dy)) {
++                const int sx=srcClip.left+placement.sourceX(visible.left)-sourceStage.left;
++                const int sy=srcClip.top+placement.sourceY(visible.top)-sourceStage.top;
++                blend(visible.left-originX,visible.top-originY,src,{sx,sy,sx+vw,sy+vh},type,opacity);
++                return;
++            }
++            tTVPBaseTexture sampled(vw,vh);
++            std::vector<int> xs(vw);
++            for(int i=0;i<vw;++i)
++                xs[i]=std::clamp(srcClip.left+placement.sourceX(visible.left+i)-sourceStage.left,
++                                 srcClip.left,srcClip.right-1);
++            for(int j=0;j<vh;++j) {
++                const int sy=std::clamp(srcClip.top+placement.sourceY(visible.top+j)-sourceStage.top,
++                                        srcClip.top,srcClip.bottom-1);
++                const auto* in=static_cast<const uint32_t*>(src->GetTexture()->GetScanLineForRead(sy));
++                auto* out=static_cast<uint32_t*>(sampled.GetTexture()->GetScanLineForWrite(j));
++                for(int i=0;i<vw;++i) out[i]=in[xs[i]];
++            }
++            blend(visible.left-originX,visible.top-originY,&sampled,{0,0,vw,vh},type,opacity);
++            return;
++        }
++        if(x<0) { srcClip.left-=x; x=0; }
++        if(y<0) { srcClip.top-=y; y=0; }
++        const int maxW=int(canvas.GetWidth()), maxH=int(canvas.GetHeight());
++        if(x+srcClip.get_width()>maxW) srcClip.right=srcClip.left+(maxW-x);
++        if(y+srcClip.get_height()>maxH) srcClip.bottom=srcClip.top+(maxH-y);
++        if(srcClip.is_empty()) return;
++        blend(x,y,src,srcClip,type,opacity);
++    }
++    void blend(int x,int y,tTVPBaseTexture* src,const tTVPRect& srcClip,
++               tTVPLayerType type,int opacity) {
++        if(rawCopy) {canvas.CopyRect(x,y,src,srcClip);return;}
++        if(nativeBlend) {nativeBlend(&canvas,groupType,x,y,src,srcClip,type,opacity,false);return;}
++        if(flatComposite) {
++            // Match the normal opaque window target; cross-role effects
++            // cannot be approximated by a transparent spatial material.
++            canvas.Blt(x,y,src,srcClip,type,opacity,false);
++            return;
++        }
++        // bmCopy copies the undefined source alpha on opaque layers.
++        // CopyOnAlpha instead treats the source as fully covered and
++        // composites its constant opacity into the straight-alpha target.
++        if(type==ltOpaque)
++            canvas.Blt(x,y,src,srcClip,bmCopyOnAlpha,opacity,false);
++        else if(type==ltAlpha || type==ltPsNormal)
++            canvas.Blt(x,y,src,srcClip,bmAlphaOnAlpha,opacity,false);
++        else if(type==ltAddAlpha) {
++            // Additive-alpha stores premultiplied channels. The software
++            // backend has no bmAddAlphaOnAlpha implementation; normalize
++            // into straight alpha before blending into our role texture.
++            tTVPBaseTexture straight(srcClip.get_width(),srcClip.get_height());
++            for(int row=0;row<srcClip.get_height();row++) {
++                const auto* in=static_cast<const uint32_t*>(src->GetTexture()->GetScanLineForRead(srcClip.top+row))+srcClip.left;
++                auto* out=static_cast<uint32_t*>(straight.GetTexture()->GetScanLineForWrite(row));
++                for(int col=0;col<srcClip.get_width();col++) {
++                    unsigned pixel=in[col],a=pixel>>24;
++                    unsigned result=a<<24;
++                    if(a) for(int shift=0;shift<24;shift+=8)
++                        result|=std::min(255u,(((pixel>>shift)&255)*255+a/2)/a)<<shift;
++                    out[col]=result;
++                }
++            }
++            canvas.Blt(x,y,&straight,tTVPRect(0,0,srcClip.get_width(),srcClip.get_height()),bmAlphaOnAlpha,opacity,false);
++        }
++        else
++            canvas.Blt(x,y,src,srcClip,type,opacity,false);
++    }
++};
++std::string vrEscape(const std::string& name) {
++    std::string result;
++    for(unsigned char c:name) {
++        if(c=='"'||c=='\\') result+='\\';
++        if(c>=32) result+=char(c);
++    }
++    return result;
++}
++}
++// Per-manager evidence; never carries pointer identity across replacement,
++ // resize, session restart or an unsupported composition. Only direct draw
++ // operations qualify: their full rendering inputs are the ordered recipe
++ // and exact source bytes, not an inferred dirty region or a hash.
++struct VRCaptureCache {
++    struct Recipe {
++        unsigned long long sequence=0;
++        tTVPRect rect, clipped, source;
++        int px=0,py=0,inherited=0,opacity=0,type=0,imageX=0,imageY=0,imageW=0,imageH=0;
++        uint32_t neutral=0;
++        bool selfOnly=false,hasImage=false;
++        bool operator==(const Recipe& o) const {
++            return sequence==o.sequence && rect==o.rect && clipped==o.clipped &&
++                source==o.source && px==o.px && py==o.py && inherited==o.inherited &&
++                opacity==o.opacity && type==o.type && imageX==o.imageX && imageY==o.imageY &&
++                imageW==o.imageW && imageH==o.imageH && neutral==o.neutral &&
++                selfOnly==o.selfOnly && hasImage==o.hasImage;
++        }
++    };
++    struct Source {
++        Recipe recipe;
++        std::vector<uint8_t> bytes;
++    };
++    struct Role {
++        std::vector<Source> sources;
++        VRRolePixels pixels;
++        uint64_t hash=0;
++#ifdef KRKR_CAPTURE_DIAGNOSTICS
++        std::array<size_t,4> spill{},touch{};
++#endif
++    };
++    int width=0,height=0,padX=0,padY=0;
++    std::array<Role,3> roles;
++};
++
++bool VRPresentationActive() {return VRHeadless() && vrPresentedActive;}
++bool VRMapPresentedPoint(const tTJSNI_BaseLayer* node,int& x,int& y) {
++    if(!node) return false;
++    const auto it=vrPresented.find(node->VROriginalSequence);
++    if(it==vrPresented.end()) return false;
++    const auto& p=it->second;
++    x=p.sourceX(x)-p.authored.left;
++    y=p.sourceY(y)-p.authored.top;
++    return true;
++}
++bool VRMapPresentedPoint(const tTJSNI_BaseLayer* node,double& x,double& y) {
++    if(!node) return false;
++    const auto it=vrPresented.find(node->VROriginalSequence);
++    if(it==vrPresented.end()) return false;
++    const auto& p=it->second;
++    x=(x-p.dx)/p.scale-p.authored.left;
++    y=(y-p.dy)/p.scale-p.authored.top;
++    return true;
++}
++#endif
+ 
+ //---------------------------------------------------------------------------
+ // tTVPLayerManager
+@@ -194,6 +460,9 @@ void tTVPLayerManager::AttachPrimary(tTJSNI_BaseLayer* pri)
+ void tTVPLayerManager::DetachPrimary()
+ {
+     // detach primary layer from the manager
++#ifdef KRKR_VR_HOST
++    VRCache.reset();
++#endif
+     if (Primary)
+     {
+         SetFocusTo(NULL);
+@@ -389,7 +658,11 @@ void tTVPLayerManager::NotifyResizeFromWindow(tjs_uint w, tjs_uint h)
+ tTJSNI_BaseLayer* tTVPLayerManager::GetMostFrontChildAt(tjs_int x,
+                                                         tjs_int y,
+                                                         tTJSNI_BaseLayer* except,
+-                                                        bool get_disabled)
++                                                        bool get_disabled
++#ifdef KRKR_VR_HOST
++                                                        , bool presentation
++#endif
++                                                        )
+ {
+     // return most front layer at given point.
+     // this does checking of layer's visibility.
+@@ -398,7 +671,11 @@ tTJSNI_BaseLayer* tTVPLayerManager::GetMostFrontChildAt(tjs_int x,
+         return NULL;
+ 
+     tTJSNI_BaseLayer* lay = NULL;
+-    Primary->GetMostFrontChildAt(x, y, &lay, except, get_disabled);
++    Primary->GetMostFrontChildAt(x, y, &lay, except, get_disabled
++#ifdef KRKR_VR_HOST
++        , presentation && VRPresentationActive()
++#endif
++    );
+     return lay;
+ }
+ //---------------------------------------------------------------------------
+@@ -407,7 +684,10 @@ void tTVPLayerManager::PrimaryClick(tjs_int x, tjs_int y)
+     tTJSNI_BaseLayer* l = GetMostFrontChildAt(x, y);
+     if (l && CaptureOwner == l)
+     {
+-        l->FromPrimaryCoordinates(x, y);
++#ifdef KRKR_VR_HOST
++        if (!VRPresentationActive() || !VRMapPresentedPoint(l,x,y))
++#endif
++            l->FromPrimaryCoordinates(x, y);
+         l->FireClick(x, y);
+     }
+ }
+@@ -417,7 +697,10 @@ void tTVPLayerManager::PrimaryDoubleClick(tjs_int x, tjs_int y)
+     tTJSNI_BaseLayer* l = GetMostFrontChildAt(x, y);
+     if (l /*&& CaptureOwner == l*/)
+     {
+-        l->FromPrimaryCoordinates(x, y);
++#ifdef KRKR_VR_HOST
++        if (!VRPresentationActive() || !VRMapPresentedPoint(l,x,y))
++#endif
++            l->FromPrimaryCoordinates(x, y);
+         l->FireDoubleClick(x, y);
+     }
+ }
+@@ -428,7 +711,10 @@ void tTVPLayerManager::PrimaryMouseDown(tjs_int x, tjs_int y, tTVPMouseButton mb
+     tTJSNI_BaseLayer* l = CaptureOwner ? CaptureOwner : GetMostFrontChildAt(x, y);
+     if (l)
+     {
+-        l->FromPrimaryCoordinates(x, y);
++#ifdef KRKR_VR_HOST
++        if (!VRPresentationActive() || !VRMapPresentedPoint(l,x,y))
++#endif
++            l->FromPrimaryCoordinates(x, y);
+         ReleaseCaptureCalled = false;
+         l->FireMouseDown(x, y, mb, flags);
+         bool no_capture = ReleaseCaptureCalled;
+@@ -466,7 +752,10 @@ void tTVPLayerManager::PrimaryMouseUp(tjs_int x, tjs_int y, tTVPMouseButton mb,
+     {
+         int orig_x = x, orig_y = y;
+ 
+-        l->FromPrimaryCoordinates(x, y);
++#ifdef KRKR_VR_HOST
++        if (!VRPresentationActive() || !VRMapPresentedPoint(l,x,y))
++#endif
++            l->FromPrimaryCoordinates(x, y);
+         l->FireMouseUp(x, y, mb, flags);
+ 
+         if (!TVPIsAnyMouseButtonPressedInShiftStateFlags(flags))
+@@ -572,7 +861,10 @@ void tTVPLayerManager::PrimaryMouseMove(tjs_int x, tjs_int y, tjs_uint32 flags)
+     {
+         if (poschanged)
+         {
+-            l->FromPrimaryCoordinates(x, y);
++#ifdef KRKR_VR_HOST
++            if (!VRPresentationActive() || !VRMapPresentedPoint(l,x,y))
++#endif
++                l->FromPrimaryCoordinates(x, y);
+             l->FireMouseMove(x, y, flags);
+         }
+     }
+@@ -590,7 +882,10 @@ void tTVPLayerManager::PrimaryTouchDown(
+     tTJSNI_BaseLayer* l = GetMostFrontChildAt(ix, iy);
+     if (l)
+     {
+-        l->FromPrimaryCoordinates(x, y);
++#ifdef KRKR_VR_HOST
++        if (!VRPresentationActive() || !VRMapPresentedPoint(l,x,y))
++#endif
++            l->FromPrimaryCoordinates(x, y);
+         ReleaseTouchCaptureIDMark = (tjs_int64)id;
+         l->FireTouchDown(x, y, cx, cy, id);
+         if (ReleaseTouchCaptureIDMark == (tjs_int64)id)
+@@ -607,7 +902,10 @@ void tTVPLayerManager::PrimaryTouchUp(
+     tTJSNI_BaseLayer* l = GetTouchCapture(id) ? GetTouchCapture(id) : GetMostFrontChildAt(ix, iy);
+     if (l)
+     {
+-        l->FromPrimaryCoordinates(x, y);
++#ifdef KRKR_VR_HOST
++        if (!VRPresentationActive() || !VRMapPresentedPoint(l,x,y))
++#endif
++            l->FromPrimaryCoordinates(x, y);
+         l->FireTouchUp(x, y, cx, cy, id);
+         ReleaseTouchCapture(id);
+     }
+@@ -620,7 +918,10 @@ void tTVPLayerManager::PrimaryTouchMove(
+     tTJSNI_BaseLayer* l = GetTouchCapture(id) ? GetTouchCapture(id) : GetMostFrontChildAt(ix, iy);
+     if (l)
+     {
+-        l->FromPrimaryCoordinates(x, y);
++#ifdef KRKR_VR_HOST
++        if (!VRPresentationActive() || !VRMapPresentedPoint(l,x,y))
++#endif
++            l->FromPrimaryCoordinates(x, y);
+         l->FireTouchMove(x, y, cx, cy, id);
+     }
+ }
+@@ -1198,6 +1499,686 @@ void tTVPLayerManager::UpdateToDrawDevice()
+         return;
+     Primary->CompleteForWindow(this);
+ }
++#ifdef KRKR_VR_HOST
++// Called within the one normal window completion, after BeforeCompletion
++// prepares transition phases and cached sources, before AfterCompletion.
++void tTVPLayerManager::PublishVRRoles()
++{
++    if (Primary && VRHeadless()) {
++        const int w=Primary->GetWidth(),h=Primary->GetHeight();
++        // A completion can happen while startup is constructing layers.
++        if(w>0 && h>0 && w<=4096 && h<=4096) {
++            VRFrame frame;
++            frame.width=w; frame.height=h;
++            tTVPRect stage(0,0,w,h);
++            frame.charPadX=VRLayerGeometry::sourcePadX(w);
++            frame.charPadY=VRLayerGeometry::sourcePadY(h);
++            const int padX=frame.charPadX,padY=frame.charPadY;
++            // Negative stage coordinates are valid real sprite pixels. The
++            // core origin is at (+padX,+padY) in the capture bitmap.
++            const tTVPRect charStage(-padX,-padY,w+padX,h+padY);
++            // Enumerate the COMPLETE authored tree (including invisible
++            // placeholders), independent of the role-classification heuristic.
++            // Disallow editing the primary stage or a child of a transition or
++            // unsupported blend group. Such nodes remain visible in the list.
++            const auto& requested=VRActiveOriginalTransforms();
++            std::unordered_map<tTJSNI_BaseLayer*,VRPlacement> placements;
++            std::unordered_map<unsigned long long,VRPlacement> presented;
++            std::ostringstream manifest;
++            manifest<<"[";
++            size_t layerCount=0;
++            bool anyEdit=false;
++            auto normalGroup=[](tTVPLayerType type) {
++                return type==ltOpaque || type==ltAlpha || type==ltPsNormal || type==ltBinder;
++            };
++            auto orderedChildren=[](tTJSNI_BaseLayer* parent) {
++                std::vector<tTJSNI_BaseLayer*> children;
++                for(unsigned i=0;i<parent->GetCount();++i)
++                    if(auto* child=parent->GetChildren(i)) children.push_back(child);
++                std::stable_sort(children.begin(),children.end(),[](auto* a,auto* b){
++                    return a->GetAbsoluteOrderIndex()<b->GetAbsoluteOrderIndex();
++                });
++                return children;
++            };
++            auto enumerate=[&](auto&& self,tTJSNI_BaseLayer* node,
++                const VRPlacement& parent,bool safe,int depth,const std::string& parentId,unsigned ordinal)->bool {
++                const auto name=node->GetName().AsStdString();
++                const auto id=vrOriginalId(parentId,name,ordinal);
++                VRPlacement p=parent;
++                p.descendants=false;
++                p.authored=node==Primary ? stage : node->GetRect();
++                if(node!=Primary) p.authored.add_offsets(parent.authored.left,parent.authored.top);
++                const auto type=node->DisplayType;
++                const bool safeType=normalGroup(type) || type==ltAddAlpha;
++                const bool editable=depth>0 && depth<=32 && safe && safeType &&
++                    !node->InTransition && !p.authored.is_empty();
++                bool ownEdit=false;
++                if(editable) {
++                    auto it=requested.find(id);
++                    if(it!=requested.end()) {
++                        const auto& t=it->second;
++                        const double cx=(double(p.authored.left)+p.authored.right)*0.5;
++                        const double cy=(double(p.authored.top)+p.authored.bottom)*0.5;
++                        // The translation is a fraction of the ORIGINAL full
++                        // stage width, not a fraction of the layer or parent.
++                        p.dx+=parent.scale*(1-t.scale)*cx+double(t.offset)*w;
++                        p.dy+=parent.scale*(1-t.scale)*cy;
++                        p.scale*=t.scale;
++                        ownEdit=t.scale!=1.f || t.offset!=0.f;
++                    }
++                }
++                p.edited=ownEdit || parent.edited;
++                if(layerCount++) manifest<<",";
++                manifest<<"{\"id\":\""<<id<<"\",\"name\":\""
++                        <<vrJsonName(name)<<"\",\"depth\":"
++                        <<depth<<",\"editable\":"<<(editable?"true":"false")<<"}";
++                // Compute duplicate ranks once per parent, independently of painting order.
++                auto children=orderedChildren(node);
++                std::vector<unsigned> ordinals(children.size(),0);
++                if(children.size()>1) {
++                    std::vector<size_t> byCreation(children.size());
++                    for(size_t i=0;i<children.size();++i) byCreation[i]=i;
++                    std::sort(byCreation.begin(),byCreation.end(),[&](size_t a,size_t b) {
++                        return children[a]->VROriginalSequence < children[b]->VROriginalSequence;
++                    });
++                    std::unordered_map<std::string,unsigned> next;
++                    for(auto i:byCreation) ordinals[i]=next[children[i]->GetName().AsStdString()]++;
++                }
++                for(size_t i=0;i<children.size();++i)
++                    p.descendants|=self(self,children[i],p,safe && !node->InTransition && normalGroup(type),depth+1,id,ordinals[i]);
++                placements.emplace(node,p);
++                if(!requested.empty()) presented.emplace(node->VROriginalSequence,p);
++                anyEdit|=ownEdit;
++                return ownEdit || p.descendants;
++            };
++            enumerate(enumerate,Primary,VRPlacement{},true,0,"",0);
++            manifest<<"]";
++            frame.originalLayers=manifest.str();
++            auto classifyRole=[&](tTJSNI_BaseLayer* child,const tTVPRect& rect,int opacity,
++                                  size_t idx,size_t count,bool bgFound,bool& opaqueFallback,bool& wrapper)->int {
++                std::string name=child->GetName().AsStdString(),lower=name;
++                std::transform(lower.begin(),lower.end(),lower.begin(),[](unsigned char c){return std::tolower(c);});
++                auto match=[&](std::initializer_list<const char*> terms){
++                    for(auto term:terms) if(lower.find(term)!=std::string::npos) return true;
++                    return false;
++                };
++                const bool full=rect.left<=0 && rect.top<=0 && rect.right>=w && rect.bottom>=h;
++                int role=VRRoleOverride(name);
++                opaqueFallback=false;
++                const bool uiHint=lower=="face" || lower=="trans_face" || match({"msgface","facewindow","message","msg","ui","text","dialog","button","sys","menu","select","choice","backlog","history","config","save","load","start","system","extra","flowchart","exit","cursor","window","frame","caption","plate","date","hud","guide","help","quick","mask","letterbox","blackbar","curtain","メッセージ","ボタン","システム","メニュー","ウィンドウ","履歴","選択","日付"});
++                const bool charHint=match({"char","fg","stand","tachie","sprite","body","立ち絵","キャラ","前景"});
++                // A named message/character group is a real semantic subtree,
++                // even when it has no own image. Do not split its descendants.
++                const bool isWrapperName=role<0 && !uiHint && !charHint && child->GetCount()>0 && ((full &&
++                    (!child->GetHasImage() || lower.empty() || lower=="トップレイヤ" ||
++                     lower=="primary" || lower=="fore" || lower=="back" || lower=="world" ||
++                     lower=="表-背景" || lower=="裏-背景" || lower=="fore-base" ||
++                     lower=="back-base" || lower=="base" || lower=="bg")) ||
++                    (!child->GetHasImage() && child->GetType()==ltBinder));
++                wrapper=isWrapperName;
++                if(wrapper) return 0;
++                if(role<0) {
++                    if(uiHint) role=2;
++                    else if(charHint) role=1;
++                    else if(match({"face"})) role=(rect.top>=h/2) ? 2 : 1;
++                    else if(match({"base","bg","back","cg","stage","event","背景","ベース","イベント","スチル"}) || lower=="ev") role=0;
++                    else if(match({"title","タイトル"})) role=2;
++                    else if(!bgFound && full && child->GetType()==ltOpaque && opacity==255) { role=0; opaqueFallback=true; }
++                    else if(rect.top>=h/2 && rect.get_width()<=w/2 && rect.get_height()<=h/2) role=2;
++                    else if(idx+2>=count && rect.top>=h/2 && rect.get_width()>=w/2) role=2;
++                    else role=1;
++                }
++                return role;
++            };
++            std::array<std::unique_ptr<VRRoleDrawable>,3> roles;
++            // Ignore occlusion exclusions derived from the flat scene: a
++            // hidden-under-character BG pixel still belongs in the BG output.
++            std::vector<std::pair<tTJSNI_BaseLayer*,tTVPRect>> exclusions;
++            auto clearExclusions=[&](auto&& self,tTJSNI_BaseLayer* l)->void {
++                exclusions.emplace_back(l,l->UpdateExcludeRect);
++                l->UpdateExcludeRect=tTVPRect(0,0,0,0);
++                frame.transition|=l->InTransition;
++                for(unsigned i=0;i<l->GetCount();i++) {
++                    auto* c=l->GetChildren(i);
++                    if(c) self(self,c);
++                }
++            };
++            clearExclusions(clearExclusions,Primary);
++            auto restore=[&](){for(auto& p:exclusions) p.first->UpdateExcludeRect=p.second;};
++            try {
++                bool bgFound=false;
++                bool hasConfirmedBg=false, hasNonBgBackdrop=false;
++                bool orderFallback=false;
++#ifdef KRKR_CAPTURE_DIAGNOSTICS
++                std::string orderReason;
++#endif
++                struct DrawOp {
++                    tTJSNI_BaseLayer* layer;
++                    tTVPRect rect, clipped;
++                    int role, px, py, inherited;
++                    bool selfOnly;
++                    int visible=-1;
++                };
++                std::vector<DrawOp> ops;
++                // Blank alpha placeholders are common in KAG's layer tree.
++                // Do not lose 3D simply because an unused invisible textbox
++                // happens to be declared earlier than a character layer.
++                auto hasCoverage=[&](DrawOp& op) {
++                    if(op.visible>=0) return op.visible!=0;
++                    const auto type=op.layer->GetType();
++                    const bool checkAlpha=type==ltAlpha || type==ltPsNormal;
++                    if(!checkAlpha || op.layer->InTransition || (!op.selfOnly && op.layer->GetCount()>0)) {
++                        op.visible=1;
++                        return true;
++                    }
++                    auto* image=op.layer->GetMainImage();
++                    if(!image) {op.visible=0;return false;}
++                    const int ix=op.rect.left+op.layer->GetImageLeft(),iy=op.rect.top+op.layer->GetImageTop();
++                    tTVPRect imageRect(ix,iy,ix+int(image->GetWidth()),iy+int(image->GetHeight()));
++                    tTVPRect area;
++                    const auto sourceClip=placements.at(op.layer).inverse(op.clipped);
++                    if(TVPIntersectRect(&area,imageRect,sourceClip)) {
++                        for(int y=area.top;y<area.bottom;y++) {
++                            const auto* row=static_cast<const uint32_t*>(image->GetTexture()->GetScanLineForRead(y-iy));
++                            for(int x=area.left;x<area.right;x++) if(row[x-ix]>>24) {
++                                op.visible=1;return true;
++                            }
++                        }
++                    }
++                    op.visible=0;return false;
++                };
++                auto record=[&](tTJSNI_BaseLayer* layer,const tTVPRect& rect,const tTVPRect& clipped,
++                                int role,int px,int py,int inherited,bool selfOnly) {
++                    // PICO has three ordered planes. If painter order runs
++                    // backwards across overlapping roles, no three-plane
++                    // arrangement can guarantee the original occlusion.
++                    DrawOp op{layer,rect,clipped,role,px,py,inherited,selfOnly};
++                    for(auto& previous:ops) {
++                        const auto& p=previous.clipped;
++                        if(!orderFallback &&
++                           VRLayerGeometry::orderConflict(previous.role,role,p.left,p.top,p.right,p.bottom,
++                                                          clipped.left,clipped.top,clipped.right,clipped.bottom) &&
++                           hasCoverage(previous) && hasCoverage(op)) {
++                            orderFallback=true;
++#ifdef KRKR_CAPTURE_DIAGNOSTICS
++                            orderReason=previous.layer->GetName().AsStdString()+" before "+layer->GetName().AsStdString();
++#endif
++                        }
++                    }
++                    const auto type=layer->GetType();
++                    if(!orderFallback && type!=ltOpaque && type!=ltAlpha && type!=ltPsNormal && type!=ltAddAlpha && type!=ltBinder) {
++                        orderFallback=true;
++#ifdef KRKR_CAPTURE_DIAGNOSTICS
++                        orderReason="blend: "+layer->GetName().AsStdString();
++#endif
++                    }
++                    ops.push_back(op);
++                };
++                auto exposedCarrierBounds=[&](tTJSNI_BaseLayer* node,tTVPRect rect,const tTVPRect& parentBounds) {
++                    // Only bypass a full-stage structural wrapper's original
++                    // viewport boundary. Smaller/nested authored clipping
++                    // windows continue to clip exactly as the game requested.
++                    if(rect.left<=0 && rect.top<=0 && rect.right>=w && rect.bottom>=h) {
++                        if(rect.left==0) rect.left=-padX;
++                        if(rect.top==0) rect.top=-padY;
++                        if(rect.right==w) rect.right=w+padX;
++                        if(rect.bottom==h) rect.bottom=h+padY;
++                    }
++                    tTVPRect clipped;
++                    if(!TVPIntersectRect(&clipped,placements.at(node).map(rect),parentBounds)) return tTVPRect(0,0,0,0);
++                    return clipped;
++                };
++                unsigned restoredSourceLayers=0;
++                auto recoverSourceAtStageEdge=[&](tTJSNI_BaseLayer* layer,tTVPRect rect) {
++                    // KRKR can give a layer a stage-sized display Rect while
++                    // retaining a larger original MainImage (ImageLeft/Top).
++                    // Recover only the real image beyond a *viewport* edge,
++                    // never an internal sprite/crop edge or an opaque CG.
++                    const auto type=layer->GetType();
++                    if(layer->InTransition || (type!=ltAlpha && type!=ltPsNormal && type!=ltAddAlpha))
++                        return rect;
++                    auto* image=layer->GetMainImage();
++                    if(!image) return rect;
++                    const int ix=rect.left+layer->GetImageLeft(),iy=rect.top+layer->GetImageTop();
++                    tTVPRect recovered=rect;
++                    if(rect.left==0) recovered.left=std::min(rect.left,ix);
++                    if(rect.top==0) recovered.top=std::min(rect.top,iy);
++                    if(rect.right==w) recovered.right=std::max(rect.right,ix+int(image->GetWidth()));
++                    if(rect.bottom==h) recovered.bottom=std::max(rect.bottom,iy+int(image->GetHeight()));
++                    if(recovered.left!=rect.left || recovered.top!=rect.top ||
++                       recovered.right!=rect.right || recovered.bottom!=rect.bottom)
++                        ++restoredSourceLayers;
++                    return recovered;
++                };
++#ifdef KRKR_CAPTURE_DIAGNOSTICS
++                unsigned logged=0;
++                std::ostringstream debug;
++                debug << "{\"width\":"<<w<<",\"height\":"<<h<<",\"inTransition\":"<<frame.transition<<",\"layers\":[";
++#endif
++                auto classifyBackdrop=[&](tTJSNI_BaseLayer* node,const tTVPRect& r,int opacity,int role,bool opaqueFallback) {
++                    if(!node->GetHasImage() || !opacity) return;
++                    std::string lower=node->GetName().AsStdString();
++                    std::transform(lower.begin(),lower.end(),lower.begin(),[](unsigned char c){return std::tolower(c);});
++                    auto match=[&](std::initializer_list<const char*> terms){
++                        for(auto term:terms) if(lower.find(term)!=std::string::npos) return true;
++                        return false;
++                    };
++                    const bool large=r.get_width()>=w/2 && r.get_height()>=h/2;
++                    const bool nonBg=lower=="ev" ||
++                        match({"evimage","event","cg","still","\u30b9\u30c1\u30eb","\u30a4\u30d9\u30f3\u30c8","movie","title_bg","cover","logo","brand","splash","credit","staff","ending","opening","\u30bf\u30a4\u30c8\u30eb","\u30ed\u30b4","\u8868\u7d19"}) ||
++                        (large && ((match({"menu"}) && !match({"quickmenu","quick_menu"})) || match({"title","backlog","history","save","load","config","gallery","flowchart","extra","\u5c65\u6b74","\u30bb\u30fc\u30d6","\u30ed\u30fc\u30c9","\u8a2d\u5b9a"})));
++                    if(opacity>=64 && nonBg) hasNonBgBackdrop=true;
++                    if(role==0 && !nonBg && (lower=="stage" || lower=="base" || lower=="bg" ||
++                        lower=="\u80cc\u666f" || lower=="\u8868-\u80cc\u666f" || lower=="\u88cf-\u80cc\u666f" || opaqueFallback))
++                        hasConfirmedBg=true;
++                };
++#ifdef KRKR_CAPTURE_DIAGNOSTICS
++                auto log=[&](tTJSNI_BaseLayer* node,const tTVPRect& r,int depth,int opacity,int role) {
++                    if(!node->GetHasImage() || logged>=24) return;
++                    if(logged++) debug<<",";
++                    debug<<"{\"name\":\""<<vrEscape(node->GetName().AsStdString())<<"\",\"depth\":"<<depth
++                         <<",\"type\":"<<int(node->GetType())<<",\"hasImage\":true,\"rect\":["<<r.left<<","<<r.top<<","<<r.right<<","<<r.bottom
++                         <<"],\"opacity\":"<<opacity<<",\"role\":\""<<(role==0?"BG":role==1?"CHAR":"UI")<<"\"";
++                    if(auto* image=node->GetMainImage()) {
++                        const int ix=r.left+node->GetImageLeft(),iy=r.top+node->GetImageTop();
++                        debug<<",\"imageRect\":["<<ix<<","<<iy<<","<<ix+int(image->GetWidth())<<","<<iy+int(image->GetHeight())<<"]";
++                    }
++                    debug<<"}";
++                };
++#else
++                auto log=[](tTJSNI_BaseLayer*,const tTVPRect&,int,int,int) {};
++#endif
++                auto visit=[&](auto&& self,tTJSNI_BaseLayer* parent,int px,int py,tTVPRect bounds,
++                               tTVPRect foreBounds,int inherited,int depth,int subtreeRole,bool logOnly)->void {
++                    std::vector<tTJSNI_BaseLayer*> children;
++                    for(unsigned i=0;i<parent->GetCount();i++) {
++                        auto* c=parent->GetChildren(i);
++                        if(c && c->IsSeen()) children.push_back(c);
++                    }
++                    std::stable_sort(children.begin(),children.end(),[](auto* a,auto* b) {
++                        return a->GetAbsoluteOrderIndex()<b->GetAbsoluteOrderIndex();
++                    });
++                    for(size_t i=0;i<children.size();i++) {
++                        auto* child=children[i];
++                        tTVPRect rect=child->GetRect();
++                        rect.add_offsets(px,py);
++                        const auto& placement=placements.at(child);
++                        const auto displayed=placement.map(rect);
++                        const int opacity=(inherited*child->GetOpacity()+127)/255;
++                        if(!opacity) continue;
++                        if(logOnly) {
++                            tTVPRect clipped;
++                            if(!TVPIntersectRect(&clipped,displayed,subtreeRole==1 ? foreBounds : bounds)) continue;
++                            classifyBackdrop(child,rect,opacity,subtreeRole,false);
++                            log(child,rect,depth,opacity,subtreeRole);
++                            self(self,child,rect.left,rect.top,clipped,clipped,opacity,depth+1,subtreeRole,true);
++                            continue;
++                        }
++                        bool opaqueFallback=false, wrapper=false;
++                        int role=subtreeRole>=0 ? subtreeRole :
++                            classifyRole(child,rect,opacity,i,children.size(),bgFound,opaqueFallback,wrapper);
++                        tTVPRect clipped;
++                        // A full-stage transparent/binder character parent is
++                        // also a carrier; keep its children in the CHAR role
++                        // rather than reclassifying face/accessory sublayers.
++                        const auto type=child->GetType();
++                        if(!child->GetHasImage() && child->GetCount()==0 && type!=ltOpaque) continue;
++                        const bool foreCarrier=role==1 && child->GetCount()>0 &&
++                            opacity==255 && (type==ltBinder || type==ltAlpha || type==ltPsNormal) &&
++                            rect.left<=0 && rect.top<=0 && rect.right>=w && rect.bottom>=h;
++                        const tTVPRect& activeBounds=role==1 ? foreBounds : bounds;
++                        if(!TVPIntersectRect(&clipped,displayed,activeBounds)) continue;
++                        classifyBackdrop(child,rect,opacity,role,opaqueFallback);
++                        log(child,rect,depth,opacity,role);
++                        if(wrapper || foreCarrier) {
++                            if(child->InTransition) {
++                                // A transitioning container (e.g. 表-背景 during character expression crossfade)
++                                // blends BG+CHAR+UI together; do not flatten CHAR onto the scaled BG plane.
++                                // Hold previous separated BG/CHAR layers until the crossfade completes.
++                                frame.wrapperTransition=true;
++                                continue;
++                            }
++                            // A group opacity or a non-normal group blend is
++                            // applied once to the entire subtree in KRKR.
++                            if(!orderFallback && (opacity!=255 || (type!=ltBinder && type!=ltOpaque && type!=ltAlpha && type!=ltPsNormal))) {
++                                orderFallback=true;
++#ifdef KRKR_CAPTURE_DIAGNOSTICS
++                                orderReason="group: "+child->GetName().AsStdString();
++#endif
++                            }
++                            if(child->GetHasImage()) {
++                                tTVPRect selfClip=clipped;
++                                if(foreCarrier) {
++                                    const auto recovered=recoverSourceAtStageEdge(child,rect);
++                                    TVPIntersectRect(&selfClip,placement.map(recovered),foreBounds);
++                                }
++                                record(child,rect,selfClip,role,0,0,inherited,true);
++                                if(role==0) bgFound=true;
++                            }
++                            self(self,child,rect.left,rect.top,clipped,exposedCarrierBounds(child,rect,foreBounds),
++                                 opacity,depth+1,foreCarrier ? 1 : -1,false);
++                        } else {
++                            if(role==0) bgFound=true;
++                            record(child,rect,clipped,role,px,py,inherited,false);
++                            if(role==1 && child->GetHasImage()) {
++                                const auto recovered=recoverSourceAtStageEdge(child,rect);
++                                // Preserve the engine's normal in-Rect subtree
++                                // composition. Only restore nonoverlapping
++                                // strips from the real backing image outside it.
++                                const tTVPRect strips[]={
++                                    {recovered.left,recovered.top,recovered.right,rect.top},
++                                    {recovered.left,rect.bottom,recovered.right,recovered.bottom},
++                                    {recovered.left,rect.top,rect.left,rect.bottom},
++                                    {rect.right,rect.top,recovered.right,rect.bottom}
++                                };
++                                for(const auto& strip:strips) {
++                                    tTVPRect spillClip;
++                                    if(TVPIntersectRect(&spillClip,placement.map(strip),foreBounds))
++                                        record(child,rect,spillClip,role,0,0,inherited,true);
++                                }
++                            }
++                            self(self,child,rect.left,rect.top,clipped,clipped,opacity,depth+1,role,true);
++                        }
++                    }
++                };
++                if(Primary->InTransition) {
++                    frame.wrapperTransition=true;
++                } else {
++                    if(Primary->GetHasImage()) {
++                        record(Primary,stage,stage,0,0,0,255,true);
++                        classifyBackdrop(Primary,stage,Primary->GetOpacity(),0,Primary->GetType()==ltOpaque && Primary->GetOpacity()==255);
++                        log(Primary,stage,0,Primary->GetOpacity(),0);
++                    }
++                    visit(visit,Primary,0,0,stage,charStage,Primary->GetOpacity(),1,-1,false);
++                }
++                // The KRKR window damage region is clipped at the authored
++                // viewport, and cannot prove that recovered CHAR overscan or
++                // a raw script image-buffer write is unchanged. Instead, for
++                // direct draws verify *all sampled source bytes*, plus the
++                // exact painter-ordered recipe. No damage/hash-only shortcut.
++                // Groups with cache/children, transitions, edited geometry and
++                // the flat painter fallback deliberately keep the old path.
++                std::array<bool,3> eligible{},reused{};
++                if(frame.transition || frame.wrapperTransition || orderFallback) {
++                    VRCache.reset();
++                } else {
++                    if(!VRCache || VRCache->width!=w || VRCache->height!=h ||
++                        VRCache->padX!=padX || VRCache->padY!=padY) {
++                        VRCache=std::make_unique<VRCaptureCache>();
++                        VRCache->width=w;VRCache->height=h;
++                        VRCache->padX=padX;VRCache->padY=padY;
++                    }
++                    struct Input {VRCaptureCache::Recipe recipe; iTVPTexture2D* texture;};
++                    std::array<std::vector<Input>,3> inputs;
++                    std::array<size_t,3> sourceBytes{};
++                    eligible.fill(true);
++                    // Bound source evidence memory even with pathological
++                    // overlapping sprites (up to 16 MiB per role).
++                    constexpr size_t MaxEvidence=16*1024*1024;
++                    for(const auto& op:ops) {
++                        if(!eligible[op.role]) continue;
++                        auto* l=op.layer;
++                        const auto& p=placements.at(l);
++                        // A sibling's transform cannot change a direct draw's
++                        // source. The recipe still checks clip and painter order.
++                        if(p.edited || (!op.selfOnly && p.descendants)) {
++                            eligible[op.role]=false;
++                            continue;
++                        }
++                        const auto type=l->DisplayType;
++                        if((!op.selfOnly && (l->GetCacheEnabled() || l->GetVisibleChildrenCount()>0)) ||
++                            (type!=ltOpaque && type!=ltAlpha && type!=ltPsNormal && type!=ltAddAlpha && type!=ltBinder)) {
++                            eligible[op.role]=false;continue;
++                        }
++                        VRCaptureCache::Recipe r;
++                        r.sequence=l->VROriginalSequence;
++                        r.rect=op.rect;r.clipped=op.clipped;r.px=op.px;r.py=op.py;
++                        r.inherited=op.inherited;r.opacity=l->GetOpacity();r.type=int(type);
++                        r.selfOnly=op.selfOnly;r.neutral=l->NeutralColor;
++                        r.source=tTVPRect(0,0,0,0);
++                        iTVPTexture2D* texture=nullptr;
++                        if(auto* image=l->GetMainImage()) {
++                            texture=image->GetTexture();
++                            if(!texture || !texture->IsCPUResident() ||
++                                texture->GetFormat()!=TVPTextureFormat::RGBA) {
++                                eligible[op.role]=false;continue;
++                            }
++                            r.hasImage=true;r.imageW=int(image->GetWidth());r.imageH=int(image->GetHeight());
++                            r.imageX=op.rect.left+l->GetImageLeft();r.imageY=op.rect.top+l->GetImageTop();
++                            tTVPRect bounds(r.imageX,r.imageY,r.imageX+r.imageW,r.imageY+r.imageH);
++                            if(TVPIntersectRect(&r.source,op.clipped,bounds)) {
++                                r.source.add_offsets(-r.imageX,-r.imageY);
++                                const size_t bytes=size_t(r.source.get_width())*r.source.get_height()*4;
++                                if(bytes>MaxEvidence-sourceBytes[op.role]) {
++                                    eligible[op.role]=false;continue;
++                                }
++                                sourceBytes[op.role]+=bytes;
++                            } else r.source=tTVPRect(0,0,0,0);
++                        }
++                        inputs[op.role].push_back({r,texture});
++                    }
++                    for(int i=0;i<3;++i) {
++                        auto& prev=VRCache->roles[i];
++                        if(!eligible[i]) {prev={};continue;}
++                        const auto& in=inputs[i];
++                        bool same=!prev.pixels.empty() && prev.sources.size()==in.size();
++                        if(same) for(size_t j=0;j<in.size();++j)
++                            if(!(prev.sources[j].recipe==in[j].recipe)) {same=false;break;}
++                        if(!same) {
++                            prev.sources.clear();prev.sources.resize(in.size());
++                            for(size_t j=0;j<in.size();++j) prev.sources[j].recipe=in[j].recipe;
++                        }
++                        bool unchanged=same;
++                        for(size_t j=0;j<in.size() && eligible[i];++j) {
++                            auto& snapshot=prev.sources[j].bytes;
++                            const auto& r=in[j].recipe.source;
++                            const size_t rowBytes=size_t(r.get_width())*4;
++                            if(!rowBytes || r.is_empty()) continue;
++                            snapshot.resize(rowBytes*r.get_height());
++                            for(int y=r.top;y<r.bottom;++y) {
++                                const auto* src=static_cast<const uint8_t*>(in[j].texture->GetScanLineForRead(y));
++                                if(!src) {eligible[i]=false;break;}
++                                auto* dest=snapshot.data()+size_t(y-r.top)*rowBytes;
++                                if(!VRRefreshSourceRow(dest,src+size_t(r.left)*4,rowBytes,same))
++                                    unchanged=false;
++                            }
++                        }
++                        if(!eligible[i]) {prev={};continue;}
++                        reused[i]=unchanged;
++                    }
++                }
++                for(int i=0;i<3;i++) {
++                    if(reused[i] || (frame.wrapperTransition && i<2)) continue;
++                    if(orderFallback && !frame.wrapperTransition && i==0) continue;
++                    roles[i]=std::make_unique<VRRoleDrawable>(
++                        i==1 ? frame.charWidth() : w,i==1 ? frame.charHeight() : h,i,false,true);
++                    roles[i]->originX=i==1 ? -padX : 0;
++                    roles[i]->originY=i==1 ? -padY : 0;
++                }
++                // Render an edited subtree through the native compositor when
++                // only its own placement changed. When a descendant is edited,
++                // compose the group in a separate clipped canvas using KRKR's
++                // own BltImage blend rules, then blend that group ONCE at its
++                // authored opacity. This avoids mutating/recalculating any
++                // engine layer/cache geometry and handles nested edited layers.
++                auto drawSelfPresented=[&](tTJSNI_BaseLayer* layer,VRRoleDrawable& target,
++                        const tTVPRect& destClip) {
++                    const auto& p=placements.at(layer);
++                    if(destClip.is_empty()) return;
++                    auto dest=p.inverse(destClip);
++                    auto src=dest;
++                    src.add_offsets(-p.authored.left,-p.authored.top);
++                    target.setPlacement(p,0,0,destClip);
++                    layer->DrawSelf(&target,dest,src);
++                };
++                auto drawSubtreePresented=[&](auto&& self,tTJSNI_BaseLayer* layer,
++                        VRRoleDrawable& target,const tTVPRect& destClip)->void {
++                    if(!layer->IsSeen()) return;
++                    const auto& p=placements.at(layer);
++                    const auto bounds=p.map(p.authored);
++                    tTVPRect clip;
++                    if(!TVPIntersectRect(&clip,bounds,destClip)) return;
++                    if(!p.descendants) {
++                        const int ox=p.authored.left-layer->GetRect().left;
++                        const int oy=p.authored.top-layer->GetRect().top;
++                        auto original=p.inverse(clip);
++                        original.add_offsets(-ox,-oy);
++                        target.setPlacement(p,ox,oy,clip);
++                        layer->Draw(&target,original,true);
++                        return;
++                    }
++                    if(layer->DisplayType==ltBinder) {
++                        // Binders have no composited image; KRKR forwards
++                        // their child draws straight to the parent target.
++                        for(auto* child:orderedChildren(layer)) self(self,child,target,clip);
++                        return;
++                    }
++                    VRRoleDrawable group(clip.get_width(),clip.get_height(),1,false,true);
++                    group.originX=clip.left;group.originY=clip.top;
++                    group.groupType=layer->DisplayType;
++                    group.nativeBlend=&tTJSNI_BaseLayer::BltImage;
++                    group.canvas.Fill(tTVPRect(0,0,clip.get_width(),clip.get_height()),
++                        layer->DisplayType==ltOpaque ? layer->NeutralColor : layer->TransparentColor);
++                    group.rawCopy=true;
++                    drawSelfPresented(layer,group,clip);
++                    group.rawCopy=false;
++                    for(auto* child:orderedChildren(layer)) self(self,child,group,clip);
++                    target.setPlacement(VRPlacement{},0,0,clip);
++                    target.DrawCompleted(clip,&group.canvas,
++                        tTVPRect(0,0,clip.get_width(),clip.get_height()),layer->DisplayType,layer->GetOpacity());
++                };
++                if(orderFallback && !frame.wrapperTransition) {
++                    // Exact painter order is more important than forced 3D.
++                    // Use KRKR's normal subtree compositor on its actual stage;
++                    // empty CHAR/UI buffers prevent stale overlays.
++                    roles[0]=std::make_unique<VRRoleDrawable>(w,h,0,true,true);
++                    const auto primaryRect=Primary->GetRect();
++                    auto rootClip=stage;
++                    rootClip.add_offsets(primaryRect.left,primaryRect.top);
++                    roles[0]->offsetX=-primaryRect.left;
++                    roles[0]->offsetY=-primaryRect.top;
++                    if(anyEdit) drawSubtreePresented(drawSubtreePresented,Primary,*roles[0],stage);
++                    else Primary->Draw(roles[0].get(),rootClip,false);
++                } else {
++                    for(const auto& op:ops) {
++                        if(reused[op.role] || (frame.wrapperTransition && op.role<2)) continue;
++                        auto* target=roles[op.role].get();
++                        const int ox=op.role==1 ? padX : 0,oy=op.role==1 ? padY : 0;
++                        target->parentOpacity=op.inherited;
++                        const auto& placement=placements.at(op.layer);
++                        // Targets may mix edited and unedited operations.
++                        target->affine=false;
++                        if(placement.edited || (!op.selfOnly && placement.descendants)) {
++                            if(op.selfOnly) drawSelfPresented(op.layer,*target,op.clipped);
++                            else drawSubtreePresented(drawSubtreePresented,op.layer,*target,op.clipped);
++                        } else if(op.selfOnly) {
++                            target->offsetX=ox; target->offsetY=oy;
++                            tTVPRect dst=op.clipped,src=op.clipped;
++                            src.add_offsets(-op.rect.left,-op.rect.top);
++                            op.layer->DrawSelf(target,dst,src);
++                        } else {
++                            target->offsetX=op.px+ox; target->offsetY=op.py+oy;
++                            tTVPRect local=op.clipped;
++                            local.add_offsets(-op.px,-op.py);
++                            op.layer->Draw(target,local,true);
++                        }
++                    }
++                }
++                frame.bgDepthEligible=hasConfirmedBg && !hasNonBgBackdrop && !orderFallback && !frame.transition && !frame.wrapperTransition;
++#ifdef KRKR_CAPTURE_DIAGNOSTICS
++                debug<<"],\"bgDepthEligible\":"<<(frame.bgDepthEligible?"true":"false")
++                     <<",\"wrapperTransition\":"<<(frame.wrapperTransition?"true":"false")
++                     <<",\"orderFallback\":"<<(orderFallback?"true":"false")
++                     <<",\"orderReason\":\""<<vrEscape(orderReason)<<"\""
++                     <<",\"charWidth\":"<<frame.charWidth()<<",\"charHeight\":"<<frame.charHeight()
++                     <<",\"charRestoredSourceLayers\":"<<restoredSourceLayers
++                     <<",\"charOrigin\":["<<padX<<","<<padY<<"]";
++                std::array<size_t,4> spill{},touch{};
++#endif
++                for(int i=0;i<3;i++) {
++                    // During a wrapper crossfade, skip extracting/hashing BG & CHAR; VRHost holds the previous clean layers.
++                    if(frame.wrapperTransition && i<2) continue;
++                    const int rw=(i==1) ? frame.charWidth() : w;
++                    const int rh=(i==1) ? frame.charHeight() : h;
++                    if(reused[i]) {
++                        const auto& cached=VRCache->roles[i];
++                        frame.pixels[i]=cached.pixels;frame.hash[i]=cached.hash;
++#ifdef KRKR_CAPTURE_DIAGNOSTICS
++                        if(i==1) {spill=cached.spill;touch=cached.touch;}
++#endif
++                        continue;
++                    }
++                    std::vector<uint8_t> output(size_t(rw)*rh*4);
++                    uint64_t h1=14695981039346656037ULL ^ uint64_t(rh);
++                    uint64_t h2=1099511628211ULL ^ (uint64_t(rw)<<32);
++                    const size_t rowBytes=size_t(rw)*4;
++                    const size_t rowWords=rowBytes/8;
++                    for(int y=0;y<rh;y++) {
++                        const auto* line=static_cast<const uint32_t*>(roles[i]->canvas.GetTexture()->GetScanLineForRead(y));
++                        auto* dst32=reinterpret_cast<uint32_t*>(output.data()+size_t(y)*rowBytes);
++                        if(i==0) {
++                            for(int x=0;x<rw;x++) dst32[x]=line[x] | 0xff000000u;
++                        } else {
++                            std::memcpy(dst32,line,rowBytes);
++                        }
++#ifdef KRKR_CAPTURE_DIAGNOSTICS
++                        if(i==1) {
++                            // Nonzero-alpha margins are evidence of actual
++                            // out-of-core source art; core-edge alpha with no
++                            // margin may indicate authored clipping/missing art.
++                            for(int x=0;x<padX;x++) if(line[x]>>24) ++spill[0];
++                            for(int x=padX+w;x<rw;x++) if(line[x]>>24) ++spill[2];
++                            if(y<padY || y>=padY+h)
++                                for(int x=padX;x<padX+w;x++) if(line[x]>>24) ++spill[y<padY ? 1 : 3];
++                            if(y>=padY && y<padY+h) {
++                                if(line[padX]>>24) ++touch[0];
++                                if(line[padX+w-1]>>24) ++touch[2];
++                                if(y==padY || y==padY+h-1)
++                                    for(int x=padX;x<padX+w;x++) if(line[x]>>24) ++touch[y==padY ? 1 : 3];
++                            }
++                        }
++#endif
++                        auto readWord=[&](size_t n) {
++                            uint64_t word;
++                            std::memcpy(&word,reinterpret_cast<const uint8_t*>(dst32)+n*8,8);
++                            return word;
++                        };
++                        for(size_t q=0;q+1<rowWords;q+=2) {
++                            h1=(h1^readWord(q))*1099511628211ULL;
++                            h2=(h2^readWord(q+1))*1099511628211ULL;
++                        }
++                        if(rowWords & 1) h1=(h1^readWord(rowWords-1))*1099511628211ULL;
++                        if(rw & 1) h2=(h2^dst32[rw-1])*1099511628211ULL;
++                    }
++                    frame.hash[i]=h1^(h2*0x9e3779b97f4a7c15ULL);
++                    frame.pixels[i]=VRRolePixels(std::move(output));
++                    if(eligible[i]) {
++                        auto& cached=VRCache->roles[i];
++                        cached.pixels=frame.pixels[i];cached.hash=frame.hash[i];
++#ifdef KRKR_CAPTURE_DIAGNOSTICS
++                        if(i==1) {cached.spill=spill;cached.touch=touch;}
++#endif
++                    }
++                }
++                frame.captureReusedMask=(reused[0]?1u:0u)|(reused[1]?2u:0u)|(reused[2]?4u:0u);
++#ifdef KRKR_CAPTURE_DIAGNOSTICS
++                debug<<",\"captureReusedMask\":"<<frame.captureReusedMask;
++                debug<<",\"charSpillLTRB\":["<<spill[0]<<","<<spill[1]<<","<<spill[2]<<","<<spill[3]
++                     <<"],\"charCoreEdgeLTRB\":["<<touch[0]<<","<<touch[1]<<","<<touch[2]<<","<<touch[3]<<"]}";
++                frame.debug=debug.str();
++#endif
++                // Hit testing uses the identical affine map as the published
++                // frame. Author TJS getLayerAt and savedata remain unchanged.
++                vrPresentedActive=anyEdit;
++                if(anyEdit) vrPresented=std::move(presented);
++                else vrPresented.clear();
++                VRPublish(std::move(frame));
++            } catch (...) {VRCache.reset();restore();throw;}
++            restore();
++        }
++    }
++}
++#endif
+ //---------------------------------------------------------------------------
+ void tTVPLayerManager::NotifyUpdateRegionFixed()
+ {
+diff --git a/core/render/LayerManager.h b/core/render/LayerManager.h
+--- a/core/render/LayerManager.h
++++ b/core/render/LayerManager.h
+@@ -14,6 +14,10 @@
+ #include "drawable.h"
+ #include "tvpinputdefs.h"
+ #include "LayerBitmap.h"
++#ifdef KRKR_VR_HOST
++#include <memory>
++struct VRCaptureCache;
++#endif
+ 
+ /*[*/
+ class tTJSNI_BaseLayer;
+@@ -273,6 +277,9 @@ class tTVPLayerManager : public iTVPLayerManager, public tTVPDrawable
+     // hold overall nodes;
+     // use GetAllNodes to retrieve the newest information of this
+     tTVPComplexRect UpdateRegion; // window update region
++#ifdef KRKR_VR_HOST
++    std::unique_ptr<VRCaptureCache> VRCache;
++#endif
+ 
+     bool FocusChangeLock;
+ 
+@@ -321,6 +328,9 @@ public: // methods from tTVPDrawable
+                                tjs_int opacity) override;
+     virtual tTVPBaseTexture* GetDrawBuffer() override { return DrawBuffer; }
+     tTVPBaseTexture* GetOrCreateDrawBuffer();
++#ifdef KRKR_VR_HOST
++    void PublishVRRoles();
++#endif
+ 
+ public:
+     void AttachPrimary(tTJSNI_BaseLayer* pri); // attach primary layer to the manager
+@@ -446,7 +456,11 @@ public:
+     tTJSNI_BaseLayer* GetMostFrontChildAt(tjs_int x,
+                                           tjs_int y,
+                                           tTJSNI_BaseLayer* except = NULL,
+-                                          bool get_disabled = false);
++                                          bool get_disabled = false
++#ifdef KRKR_VR_HOST
++                                          , bool presentation = true
++#endif
++                                          );
+ 
+     void PrimaryClick(tjs_int x, tjs_int y);
+     void PrimaryDoubleClick(tjs_int x, tjs_int y);
+diff --git a/core/render/TVPTrans.cpp b/core/render/TVPTrans.cpp
+--- a/core/render/TVPTrans.cpp
++++ b/core/render/TVPTrans.cpp
+@@ -561,6 +561,7 @@ public:
+             Options->AddRef();
+         Time = time;
+         PhaseMax = phasemax;
++        Phase = 0; // valid even before the first StartProcess
+ #ifdef TVP_TRANS_SHOW_FPS
+         Count = 0;
+         ProcessTime = 0;
+diff --git a/core/script/tjsNativeLayer.cpp b/core/script/tjsNativeLayer.cpp
+--- a/core/script/tjsNativeLayer.cpp
++++ b/core/script/tjsNativeLayer.cpp
+@@ -17,6 +17,9 @@
+ #include "LayerManager.h"
+ #include "TVPFont.h"
+ #include "Platform.h"
++#ifdef KRKR_VR_HOST
++#include "VRHost.h"
++#endif
+ 
+ #include "tjsNativeBitmap.h"
+ #include "tjsNativeFont.h"
+@@ -344,6 +347,10 @@
+ //---------------------------------------------------------------------------
+ tTJSNI_BaseLayer::tTJSNI_BaseLayer()
+ {
++#ifdef KRKR_VR_HOST
++    static unsigned long long nextSequence=0;
++    VROriginalSequence=++nextSequence;
++#endif
+     // creates bitmap holder
+     tTVPTempBitmapHolder::AddRef();
+ 
+@@ -3331,7 +3338,11 @@
+ }
+ //---------------------------------------------------------------------------
+ bool tTJSNI_BaseLayer::GetMostFrontChildAt(
+-    tjs_int x, tjs_int y, tTJSNI_BaseLayer** lay, const tTJSNI_BaseLayer* except, bool get_disabled)
++    tjs_int x, tjs_int y, tTJSNI_BaseLayer** lay, const tTJSNI_BaseLayer* except, bool get_disabled
++#ifdef KRKR_VR_HOST
++    , bool presentation
++#endif
++    )
+ {
+     // internal function
+ 
+@@ -3340,8 +3351,16 @@
+         return false; // cannot hit invisible layer
+ 
+     // convert coordinates ( the point is given by parent's coordinates )
+-    x -= Rect.left;
+-    y -= Rect.top;
++#ifdef KRKR_VR_HOST
++    const tjs_int stageX=x, stageY=y;
++    if (presentation) {
++        if (!VRMapPresentedPoint(this,x,y)) return false;
++    } else
++#endif
++    {
++        x -= Rect.left;
++        y -= Rect.top;
++    }
+ 
+     // rectangle test
+     if (x < 0 || y < 0 || x >= Rect.get_width() || y >= Rect.get_height())
+@@ -3357,7 +3376,13 @@
+             tTJSNI_BaseLayer* child = Children.GetSafeLockedObjectAt(i);
+             if (!child)
+                 continue;
+-            bool b = child->GetMostFrontChildAt(x, y, lay, except, get_disabled);
++            bool b = child->GetMostFrontChildAt(
++#ifdef KRKR_VR_HOST
++                presentation ? stageX : x, presentation ? stageY : y, lay, except, get_disabled, presentation
++#else
++                x, y, lay, except, get_disabled
++#endif
++            );
+             if (b)
+                 return true;
+         }
+@@ -3403,7 +3428,11 @@
+     }
+ 
+     // call Manager->GetMostFrontChildAt
+-    return Manager->GetMostFrontChildAt(x, y, exclude_self ? this : NULL, get_disabled);
++    return Manager->GetMostFrontChildAt(x, y, exclude_self ? this : NULL, get_disabled
++#ifdef KRKR_VR_HOST
++        , false // TJS getLayerAt stays in the author's coordinate system.
++#endif
++    );
+ }
+ //---------------------------------------------------------------------------
+ void tTJSNI_BaseLayer::FireClick(tjs_int x, tjs_int y)
+@@ -7343,6 +7372,10 @@
+         Manager->GetLayerTreeOwner()->StartBitmapCompletion(Manager);
+     try
+     {
++#ifdef KRKR_VR_HOST
++        if (Manager)
++            Manager->PublishVRRoles();
++#endif
+         InternalComplete2(Manager->GetUpdateRegionForCompletion(), drawable);
+     }
+     catch (...)
+diff --git a/environ/Platform.cpp b/environ/Platform.cpp
+--- a/environ/Platform.cpp
++++ b/environ/Platform.cpp
+@@ -14,10 +14,21 @@
+ #endif
+ 
+ #include <cstdio>
++#ifdef KRKR_VR_HOST
++#include "VRHost.h"
++#include "TVPApplication.h"
++#include "Exception.h"
++#endif
+ 
+ //---------------------------------------------------------------------------
+ void TVPAbortApplication(int code)
+ {
++#ifdef KRKR_VR_HOST
++    if(VRHeadless()) {
++        if(Application) Application->Terminate();
++        throw EAbort(TJS_N("Embedded game terminated"));
++    }
++#endif
+     exit(code);
+ }
+ //---------------------------------------------------------------------------
+diff --git a/environ/VRFile.h b/environ/VRFile.h
+new file mode 100644
+--- /dev/null
++++ b/environ/VRFile.h
+@@ -0,0 +1,79 @@
++#pragma once
++#ifdef KRKR_VR_HOST
++#include "VRHost.h"
++#include <SDL3/SDL_filesystem.h>
++#include <SDL3/SDL_iostream.h>
++#include <sys/stat.h>
++#include <dirent.h>
++#include <cstdio>
++#include <cstring>
++#include <cerrno>
++inline bool VRGetPathInfo(const char* path,SDL_PathInfo* info) {
++    if(!VRHeadless()) return SDL_GetPathInfo(path,info);
++    struct stat s{};
++    if(!path||stat(path,&s)) return false;
++    if(info) {
++        *info={};
++        info->type=S_ISDIR(s.st_mode)?SDL_PATHTYPE_DIRECTORY:S_ISREG(s.st_mode)?SDL_PATHTYPE_FILE:SDL_PATHTYPE_OTHER;
++        info->size=s.st_size;
++        info->access_time=SDL_Time(s.st_atim.tv_sec)*1000000000+s.st_atim.tv_nsec;
++        info->modify_time=SDL_Time(s.st_mtim.tv_sec)*1000000000+s.st_mtim.tv_nsec;
++        info->create_time=SDL_Time(s.st_ctim.tv_sec)*1000000000+s.st_ctim.tv_nsec;
++    }
++    return true;
++}
++inline bool VREnumerateDirectory(const char* path,SDL_EnumerateDirectoryCallback cb,void* userdata) {
++    if(!VRHeadless()) return SDL_EnumerateDirectory(path,cb,userdata);
++    DIR* dir=opendir(path);
++    if(!dir) return false;
++    std::string base=path;
++    if(!base.empty() && base.back()!='/') base+='/';
++    bool success=true;
++    while(auto* e=readdir(dir)) {
++        if(!strcmp(e->d_name,".")||!strcmp(e->d_name,"..")) continue;
++        auto result=cb(userdata,base.c_str(),e->d_name);
++        if(result!=SDL_ENUM_CONTINUE) {success=result!=SDL_ENUM_FAILURE;break;}
++    }
++    closedir(dir);
++    return success;
++}
++inline SDL_IOStream* VRIOFromFile(const char* path,const char* mode) {
++    if(!VRHeadless()) return SDL_IOFromFile(path,mode);
++    FILE* file=fopen(path,mode);
++    if(!file) return nullptr;
++    SDL_IOStreamInterface iface;
++    SDL_INIT_INTERFACE(&iface);
++    iface.size=[](void* fp)->Sint64 {
++        auto* f=static_cast<FILE*>(fp); auto cur=ftello(f);
++        if(cur<0||fseeko(f,0,SEEK_END)) return -1;
++        auto size=ftello(f); fseeko(f,cur,SEEK_SET); return size;
++    };
++    iface.seek=[](void* fp,Sint64 offset,SDL_IOWhence whence)->Sint64 {
++        auto* f=static_cast<FILE*>(fp);
++        int base=whence==SDL_IO_SEEK_SET?SEEK_SET:whence==SDL_IO_SEEK_CUR?SEEK_CUR:SEEK_END;
++        return fseeko(f,offset,base)?-1:ftello(f);
++    };
++    iface.read=[](void* fp,void* dest,size_t n,SDL_IOStatus* status)->size_t {
++        auto* f=static_cast<FILE*>(fp);
++        size_t count=fread(dest,1,n,f);
++        if(count<n) *status=feof(f)?SDL_IO_STATUS_EOF:SDL_IO_STATUS_ERROR;
++        return count;
++    };
++    iface.write=[](void* fp,const void* src,size_t n,SDL_IOStatus* status)->size_t {
++        size_t count=fwrite(src,1,n,static_cast<FILE*>(fp));
++        if(count<n) *status=SDL_IO_STATUS_ERROR;
++        return count;
++    };
++    iface.flush=[](void* fp,SDL_IOStatus* status)->bool {
++        if(fflush(static_cast<FILE*>(fp))) {*status=SDL_IO_STATUS_ERROR;return false;}
++        return true;
++    };
++    iface.close=[](void* fp)->bool {return fclose(static_cast<FILE*>(fp))==0;};
++    auto* io=SDL_OpenIO(&iface,file);
++    if(!io) fclose(file);
++    return io;
++}
++#define SDL_GetPathInfo VRGetPathInfo
++#define SDL_EnumerateDirectory VREnumerateDirectory
++#define SDL_IOFromFile VRIOFromFile
++#endif
+\ No newline at end of file
+diff --git a/environ/VRHost.h b/environ/VRHost.h
+new file mode 100644
+--- /dev/null
++++ b/environ/VRHost.h
+@@ -0,0 +1,63 @@
++#pragma once
++#include <array>
++#include <memory>
++#include <cstdint>
++#include <string>
++#include <vector>
++#include <unordered_map>
++#include "VRLayerGeometry.h"
++// A published role is immutable and can be shared by consecutive snapshots.
++// Poll can hold an old frame while the engine captures the next one.
++class VRRolePixels {
++    std::shared_ptr<const std::vector<uint8_t>> bytes;
++public:
++    VRRolePixels() = default;
++    explicit VRRolePixels(std::vector<uint8_t>&& v):
++        bytes(std::make_shared<const std::vector<uint8_t>>(std::move(v))) {}
++    bool empty() const {return !bytes || bytes->empty();}
++    size_t size() const {return bytes ? bytes->size() : 0;}
++    const uint8_t* data() const {return bytes ? bytes->data() : nullptr;}
++    uint8_t operator[](size_t i) const {return (*bytes)[i];}
++    bool sharesStorage(const VRRolePixels& other) const {return bytes==other.bytes;}
++    bool operator==(const VRRolePixels& other) const {
++        return sharesStorage(other) || (empty() && other.empty()) ||
++            (bytes && other.bytes && *bytes==*other.bytes);
++    }
++    bool operator!=(const VRRolePixels& other) const {return !(*this==other);}
++};
++
++struct VRFrame {
++    int width=0, height=0;
++    int charPadX=0, charPadY=0;
++    int charWidth() const {return width + 2*charPadX;}
++    int charHeight() const {return height + 2*charPadY;}
++    bool wrapperTransition=false;
++    bool transition=false;
++    bool bgDepthEligible = false;
++    std::array<VRRolePixels,3> pixels;
++    std::array<uint64_t,3> hash{};
++    unsigned captureReusedMask = 0;
++    std::string debug;
++    std::string originalLayers="[]";
++};
++bool VRHeadless();
++bool VRGetAsyncKeyState(unsigned key,bool getcurrent);
++bool VRBeginPlatform(int width,int height);
++void VREndPlatform();
++int VRRoleOverride(const std::string& name);
++void VRPublish(VRFrame&& frame);
++
++// Host-owned configuration, applied on the engine thread before an update.
++struct VROriginalTransform {
++    float scale=1, offset=0;
++    bool operator==(const VROriginalTransform& rhs) const {
++        return scale==rhs.scale && offset==rhs.offset;
++    }
++};
++using VROriginalTransforms=std::unordered_map<std::string,VROriginalTransform>;
++const VROriginalTransforms& VRActiveOriginalTransforms();
++bool VRSetOriginalTransforms(VROriginalTransforms transforms);
++class tTJSNI_BaseLayer;
++bool VRPresentationActive();
++bool VRMapPresentedPoint(const tTJSNI_BaseLayer* node,int& x,int& y);
++bool VRMapPresentedPoint(const tTJSNI_BaseLayer* node,double& x,double& y);
+diff --git a/environ/VRLayerGeometry.h b/environ/VRLayerGeometry.h
+new file mode 100644
+--- /dev/null
++++ b/environ/VRLayerGeometry.h
+@@ -0,0 +1,60 @@
++#pragma once
++
++// Keep this capture contract in sync with Kotlin PortalGeometry. The game
++// stage remains the core; only the CHAR canvas receives transparent overscan.
++namespace VRLayerGeometry {
++constexpr int CoreWidth = 1280, CoreHeight = 720;
++constexpr int PadX = 64, PadY = 44;
++constexpr int OuterWidth = CoreWidth + 2 * PadX;
++constexpr int OuterHeight = CoreHeight + 2 * PadY;
++
++constexpr int sourcePad(int size, int pad, int core) {
++    return (size * pad + core - 1) / core;
++}
++constexpr int sourcePadX(int width) { return sourcePad(width, PadX, CoreWidth); }
++constexpr int sourcePadY(int height) { return sourcePad(height, PadY, CoreHeight); }
++
++// Offset in source pixels of a destination pixel center. Crucially, padding
++// is not a rescale of the core: x=PadX and y=PadY still map to game origin.
++constexpr float sourceCoordinate(int pixel, int dstPad, int dstCore,
++                                 int srcPad, int srcCore) {
++    return (float(pixel - dstPad) + 0.5f) * float(srcCore) / float(dstCore)
++           - 0.5f + float(srcPad);
++}
++
++// The spatial compositor has one plane per role. An overlapping higher role
++// followed by a lower one in painter order is not representable there.
++constexpr bool orderConflict(int earlierRole,int laterRole,
++                             int left,int top,int right,int bottom,
++                             int l2,int t2,int r2,int b2) {
++    return earlierRole>laterRole && left<right && top<bottom && l2<r2 && t2<b2
++           && left<r2 && l2<right && top<b2 && t2<bottom;
++}
++
++struct Pixel { unsigned r,g,b,a; };
++constexpr unsigned roundByte(float value) {
++    return value<=0.f ? 0u : value>=255.f ? 255u : unsigned(value+0.5f);
++}
++// Samples come from the engine in straight alpha. Interpolate covered color,
++// not hidden RGB: transparent neighboring texels cannot turn a sprite edge dark.
++constexpr Pixel sampleRgba(Pixel p00,Pixel p10,Pixel p01,Pixel p11,
++                           float wx,float wy,bool premultiplied) {
++    if(p00.a==255 && p10.a==255 && p01.a==255 && p11.a==255) {
++        const float w00=(1.f-wx)*(1.f-wy),w10=wx*(1.f-wy),w01=(1.f-wx)*wy,w11=wx*wy;
++        return {roundByte(p00.r*w00+p10.r*w10+p01.r*w01+p11.r*w11),
++                roundByte(p00.g*w00+p10.g*w10+p01.g*w01+p11.g*w11),
++                roundByte(p00.b*w00+p10.b*w10+p01.b*w01+p11.b*w11),255};
++    }
++    const float a00=p00.a*(1.f-wx)*(1.f-wy);
++    const float a10=p10.a*wx*(1.f-wy);
++    const float a01=p01.a*(1.f-wx)*wy;
++    const float a11=p11.a*wx*wy;
++    const float alpha=a00+a10+a01+a11;
++    if(roundByte(alpha)==0) return {0,0,0,0};
++    const float d=premultiplied ? 255.f : alpha;
++    return {roundByte((p00.r*a00+p10.r*a10+p01.r*a01+p11.r*a11)/d),
++            roundByte((p00.g*a00+p10.g*a10+p01.g*a01+p11.g*a11)/d),
++            roundByte((p00.b*a00+p10.b*a10+p01.b*a01+p11.b*a11)/d),
++            roundByte(alpha)};
++}
++}
+diff --git a/environ/VRFramePacing.h b/environ/VRFramePacing.h
+new file mode 100644
+--- /dev/null
++++ b/environ/VRFramePacing.h
+@@ -0,0 +1,15 @@
++#pragma once
++
++namespace VRFramePacing {
++// Nanoseconds, rounded up so the update budget never exceeds the rate cap.
++constexpr long long MinPeriod = 11111112; // 90 Hz
++constexpr long long DefaultPeriod = 16666667; // 60 Hz without a valid window observation
++constexpr long long MaxPeriod = 1000000000; // 1 Hz
++constexpr bool validPeriod(long long ns) { return ns >= MinPeriod && ns <= MaxPeriod; }
++
++// Drop missed deadlines. No accumulated frame debt, even when a script or
++// composition stalls the engine thread for many periods.
++constexpr long long waitAfterWork(long long period, long long work) {
++    return work < period ? period - work : 1000000;
++}
++}
+diff --git a/environ/android/VRHost.cpp b/environ/android/VRHost.cpp
+new file mode 100644
+--- /dev/null
++++ b/environ/android/VRHost.cpp
+@@ -0,0 +1,505 @@
++#include "tjsCommHead.h"
++#include "VRHost.h"
++#include "VRFramePacing.h"
++#include "TVPApplication.h"
++#include "TVPSettings.h"
++#include "TVPWindow.h"
++#include "DrawDevice.h"
++#include "WindowManager.h"
++#include "TVPCompositor.h"
++#include "TVPDebug.h"
++#include "TVPSystem.h"
++#include "TVPScript.h"
++#include "tjsError.h"
++#include <jni.h>
++#include <android/bitmap.h>
++#include <android/log.h>
++#include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <cmath>
++#include <cstring>
++#include <condition_variable>
++#include <filesystem>
++#include <fstream>
++#include <memory>
++#include <mutex>
++#include <regex>
++#include <thread>
++#include <unordered_map>
++
++void VRResetMovieOverlays();
++
++namespace {
++std::atomic<bool> run{false}, stop{false}, headless{false};
++std::mutex lifecycle, snapshotMutex, inputMutex, pollMutex, readyMutex;
++std::condition_variable readyCv;
++std::mutex pacingMutex;
++std::condition_variable pacingCv;
++long long updatePeriodNanos=VRFramePacing::DefaultPeriod; // protected by pacingMutex
++bool ready=false, started=false;
++std::thread engine;
++std::shared_ptr<const VRFrame> latest;
++std::array<uint64_t,3> consumed{};
++std::array<VRRolePixels,3> consumedPixels;
++int consumedW=0, consumedH=0, valid=0;
++std::string status="idle";
++std::unordered_map<std::string,int> overrides;
++std::mutex transformMutex;
++VROriginalTransforms requestedTransforms;
++thread_local VROriginalTransforms activeTransforms;
++bool updateTransforms() {
++    std::lock_guard<std::mutex> lock(transformMutex);
++    if (requestedTransforms == activeTransforms) return false;
++    activeTransforms = requestedTransforms;
++    return true;
++}
++void clearTransforms() {
++    std::lock_guard<std::mutex> lock(transformMutex);
++    requestedTransforms.clear();
++}
++struct Input { int kind; float x,y; int key; };
++std::vector<Input> inputs;
++// Requested state is protected by inputMutex; delivered state is updated on
++// the engine thread before dispatch, so script callbacks see the same state.
++std::array<bool,256> requestedKeys{};
++std::array<std::atomic<bool>,256> heldKeys{};
++std::array<std::atomic<bool>,256> pressedKeys{};
++void clearKeys() {
++    requestedKeys.fill(false);
++    for(auto& key:heldKeys) key=false;
++    for(auto& key:pressedKeys) key=false;
++}
++tjs_uint32 modifiers() {
++    return (heldKeys[VK_CONTROL]?ssCtrl:0) |
++           (heldKeys[VK_SHIFT]?ssShift:0) |
++           (heldKeys[VK_MENU]?ssAlt:0);
++}
++
++void setStatus(const std::string& s) {
++    std::lock_guard<std::mutex> g(snapshotMutex);
++    status=s;
++}
++void signalReady(bool ok) {
++    {std::lock_guard<std::mutex> g(readyMutex); started=ok; ready=true;}
++    readyCv.notify_all();
++}
++void requestStop() {
++    {std::lock_guard<std::mutex> g(pacingMutex); stop=true;}
++    pacingCv.notify_all();
++}
++void waitForNextUpdate(std::chrono::steady_clock::time_point began) {
++    using namespace std::chrono;
++    std::unique_lock<std::mutex> lock(pacingMutex);
++    while (!stop) {
++        const auto period=updatePeriodNanos;
++        const auto now=steady_clock::now();
++        const auto work=duration_cast<nanoseconds>(now-began).count();
++        const auto wait=nanoseconds(VRFramePacing::waitAfterWork(period,work));
++        // Wake for stop or a changed app-window rate, not for script/scene
++        // events. One Run/pump per iteration; script clocks remain real-time.
++        if (!pacingCv.wait_until(lock,now+wait,[period]{return stop || updatePeriodNanos!=period;})) break;
++    }
++}
++void loadOverrides(const std::string& dir) {
++    overrides.clear();
++    std::ifstream f(dir+"/vr_layers.json");
++    if (!f) return;
++    std::string json((std::istreambuf_iterator<char>(f)),{});
++    std::regex entry(R"rx("([^"]+)"\s*:\s*(?:"(BG|CHAR|UI)"|([012])))rx");
++    for (auto it=std::sregex_iterator(json.begin(),json.end(),entry); it!=std::sregex_iterator(); ++it) {
++        auto r=(*it)[2].str();
++        overrides[(*it)[1].str()] = r=="BG"?0:r=="CHAR"?1:r=="UI"?2:std::stoi((*it)[3].str());
++    }
++}
++void pumpInputs() {
++    std::vector<Input> batch;
++    {std::lock_guard<std::mutex> g(inputMutex); batch.swap(inputs);}
++    for (auto i:batch) {
++        if(i.kind==3 || i.kind==4) {
++            heldKeys[i.key]=(i.kind==3);
++            if(i.kind==3) pressedKeys[i.key]=true;
++        }
++        auto* w=TVPGetActiveWindow();
++        if (!w) w=TVPMainWindow;
++        if (!w) continue;
++        const auto shift=modifiers();
++        if(i.kind==2) {
++            w->OnKeyDown(i.key,shift); w->OnKeyUp(i.key,shift);
++        } else if(i.kind==3) {
++            w->OnKeyDown(i.key,shift);
++        } else if(i.kind==4) {
++            w->OnKeyUp(i.key,shift);
++        } else {
++            int x=std::clamp(int(i.x*w->GetWidth()),0,std::max(0,w->GetWidth()-1));
++            int y=std::clamp(int(i.y*w->GetHeight()),0,std::max(0,w->GetHeight()-1));
++            if(i.kind==5) {
++                w->OnMouseWheel(shift,i.key,x,y);
++                continue;
++            }
++            if(i.kind==6) {
++                w->OnMouseMove(x,y,shift);
++                continue;
++            }
++            auto b=i.kind==0?mbLeft:mbRight;
++            w->OnMouseMove(x,y,shift);
++            w->OnMouseDown(x,y,b,shift|(i.kind==0?TVP_SS_LEFT:TVP_SS_RIGHT));
++            if(i.kind==0) w->OnClick(x,y);
++            w->OnMouseUp(x,y,b,shift);
++        }
++    }
++}
++void worker(std::string dir,int w,int h) {
++    bool appStarted=false, platformStarted=false, reported=false;
++    try {
++        headless=true;
++        loadOverrides(dir);
++        std::string window="-window="+std::to_string(w)+"x"+std::to_string(h);
++        std::string exe=dir+"/krkrsdl3_vr", renderer="-render=software";
++        // TVPParseArguments accepts either a directory or an archive file.
++        // Passing data.xp3 itself makes TVPBeforeSystemInit set the archive
++        // root as current storage while keeping patch.tjs/savedata beside it.
++        std::string project=dir;
++        if (!std::filesystem::is_regular_file(dir+"/startup.tjs") &&
++            std::filesystem::is_regular_file(dir+"/data.xp3"))
++            project=dir+"/data.xp3";
++        char* args[]={exe.data(),project.data(),window.data(),renderer.data()};
++        if (!TVPParseArguments(4,args)) throw std::runtime_error("game directory unavailable");
++        if (!VRBeginPlatform(w,h)) throw std::runtime_error("headless SDL initialization failed");
++        platformStarted=true;
++        Application=new tTVPApplication;
++        appStarted=true;
++        if (!Application->StartApplication() || !TVPStartupSuccess || TVPTerminated || !TVPMainWindow)
++            throw std::runtime_error("startup.tjs did not create a live window");
++        run=true;
++        signalReady(true); reported=true;
++        setStatus("running");
++        while (!stop) {
++            const auto began=std::chrono::steady_clock::now();
++            if (updateTransforms()) {
++                auto* window=TVPGetActiveWindow();
++                if (!window) window=TVPMainWindow;
++                if (window && window->GetDrawDevice()) {
++                    // Repaint a static scene as well as an animating one. This
++                    // is a window invalidation only; no TJS properties mutate.
++                    tjs_int width=0,height=0;
++                    window->GetDrawDevice()->GetSrcSize(width,height);
++                    if (width>0 && height>0)
++                        window->GetDrawDevice()->RequestInvalidation(tTVPRect(0,0,width,height));
++                    window->RequestUpdate();
++                }
++            }
++            if (!Application->Run()) break;
++            pumpInputs();
++            waitForNextUpdate(began);
++        }
++    } catch (const eTJSError& e) {
++        setStatus(e.GetMessage().AsStdString());
++    } catch (const std::exception& e) {
++        setStatus(e.what());
++    } catch (...) {
++        setStatus("KiriKiri engine exception");
++    }
++    {
++        std::lock_guard<std::mutex> g(inputMutex);
++        run=false;
++        inputs.clear();
++        clearKeys();
++    }
++    if (!reported) signalReady(false);
++    try {
++        if (appStarted) { Application->OnExit(); delete Application; Application=nullptr; }
++        if (platformStarted) VREndPlatform();
++        TVPClearAllArguments();
++    } catch (...) {setStatus("KiriKiri shutdown exception");}
++    VRResetMovieOverlays();
++    headless=false;
++}
++void stopEngine() {
++    requestStop();
++    if(engine.joinable()) engine.join();
++    clearTransforms();
++    // Stop publication first. Acquire locks in the same order as poll so
++    // an in-flight copy cannot re-pin old pixel storage after this reset.
++    {
++        std::lock_guard<std::mutex> p(pollMutex);
++        { std::lock_guard<std::mutex> g(snapshotMutex); latest.reset(); }
++        consumedPixels={};
++        consumed={};
++        valid=consumedW=consumedH=0;
++    }
++    std::lock_guard<std::mutex> g(inputMutex);
++    inputs.clear();
++    clearKeys();
++}
++bool copyBitmap(JNIEnv* env,jobject bitmap,const VRFrame& frame,int role,int rowBands) {
++    AndroidBitmapInfo info{};
++    if (!bitmap || AndroidBitmap_getInfo(env,bitmap,&info)!=ANDROID_BITMAP_RESULT_SUCCESS ||
++        info.format!=ANDROID_BITMAP_FORMAT_RGBA_8888 || !info.width || !info.height ||
++        info.stride<info.width*4) return false;
++    const bool foreground=role==1;
++    const int srcW=foreground ? frame.charWidth() : frame.width;
++    const int srcH=foreground ? frame.charHeight() : frame.height;
++    if(foreground && (info.width!=VRLayerGeometry::OuterWidth || info.height!=VRLayerGeometry::OuterHeight))
++        return false; // mismatched old Kotlin/native contracts must not stretch the core
++    if (srcW<=0 || srcH<=0 ||
++        frame.pixels[role].size()<size_t(srcW)*size_t(srcH)*4) return false;
++    void* data=nullptr;
++    if(AndroidBitmap_lockPixels(env,bitmap,&data)!=ANDROID_BITMAP_RESULT_SUCCESS) return false;
++    // Android Bitmap stores premultiplied RGBA by default.
++    const bool premul=(info.flags & ANDROID_BITMAP_FLAGS_ALPHA_MASK)==ANDROID_BITMAP_FLAGS_ALPHA_PREMUL;
++    const bool exact1to1=int(info.width)==srcW && int(info.height)==srcH &&
++        (!foreground || (frame.charPadX==VRLayerGeometry::PadX && frame.charPadY==VRLayerGeometry::PadY));
++    if(exact1to1) {
++        const size_t rowBytes=size_t(info.width)*4;
++        for(uint32_t y=0;y<info.height;y++) {
++            if (rowBands != 255 && !(rowBands & (1 << (uint64_t(y)*8/info.height)))) continue;
++            auto* dest=static_cast<uint8_t*>(data)+size_t(y)*info.stride;
++            const auto* src=frame.pixels[role].data()+size_t(y)*rowBytes;
++            if(!premul || role==0) {
++                std::memcpy(dest,src,rowBytes);
++            } else {
++                const auto* src32=reinterpret_cast<const uint32_t*>(src);
++                auto* dst32=reinterpret_cast<uint32_t*>(dest);
++                for(uint32_t x=0;x<info.width;x++) {
++                    const uint32_t px=src32[x];
++                    const unsigned a=px>>24;
++                    if(a==0) {
++                        dst32[x]=0;
++                    } else if(a==255) {
++                        dst32[x]=px;
++                    } else {
++                        const unsigned r=((px & 255u)*a+127u)/255u;
++                        const unsigned g=(((px>>8) & 255u)*a+127u)/255u;
++                        const unsigned b=(((px>>16) & 255u)*a+127u)/255u;
++                        dst32[x]=r | (g<<8) | (b<<16) | (a<<24);
++                    }
++                }
++            }
++        }
++    } else {
++        using namespace VRLayerGeometry;
++        struct AxisSample {int lo,hi; float weight;};
++        auto axisSample=[&](float f,int size) {
++            if(!foreground) f=std::clamp(f,0.f,float(size-1));
++            const int lo=int(std::floor(f));
++            return AxisSample{lo,lo+1,f-float(lo)};
++        };
++        auto coordX=[&](int x) {
++            return sourceCoordinate(x,foreground?PadX:0,foreground?CoreWidth:int(info.width),
++                                    foreground?frame.charPadX:0,frame.width);
++        };
++        auto coordY=[&](int y) {
++            return sourceCoordinate(y,foreground?PadY:0,foreground?CoreHeight:int(info.height),
++                                    foreground?frame.charPadY:0,frame.height);
++        };
++        std::vector<AxisSample> xs(info.width);
++        for(uint32_t x=0;x<info.width;x++) xs[x]=axisSample(coordX(x),srcW);
++        auto sample=[&](int x,int y)->Pixel {
++            // Do not clamp or mirror CHAR outside the real captured source.
++            if(foreground && (x<0 || y<0 || x>=srcW || y>=srcH)) return {0,0,0,0};
++            x=std::clamp(x,0,srcW-1); y=std::clamp(y,0,srcH-1);
++            const auto* p=frame.pixels[role].data()+(size_t(y)*srcW+x)*4;
++            return {p[0],p[1],p[2],p[3]};
++        };
++        for(uint32_t y=0;y<info.height;y++) {
++            if (rowBands != 255 && !(rowBands & (1 << (uint64_t(y)*8/info.height)))) continue;
++            auto* dest=static_cast<uint8_t*>(data)+size_t(y)*info.stride;
++            const auto sy=axisSample(coordY(y),srcH);
++            for(uint32_t x=0;x<info.width;x++) {
++                const auto sx=xs[x];
++                const Pixel rgba=sampleRgba(sample(sx.lo,sy.lo),sample(sx.hi,sy.lo),
++                                            sample(sx.lo,sy.hi),sample(sx.hi,sy.hi),
++                                            sx.weight,sy.weight,premul);
++                dest[x*4]=rgba.r; dest[x*4+1]=rgba.g; dest[x*4+2]=rgba.b; dest[x*4+3]=rgba.a;
++            }
++        }
++    }
++    AndroidBitmap_unlockPixels(env,bitmap);
++    return true;
++}
++void queue(Input i) {
++    std::lock_guard<std::mutex> g(inputMutex);
++    if(!run || stop) return;
++    if(i.kind==6 && !inputs.empty() && inputs.back().kind==6) {
++        inputs.back()=i;
++        return;
++    }
++    if(inputs.size()<256) inputs.push_back(i);
++}
++void setKeyHeld(int key,bool held) {
++    if(key<0 || key>=int(requestedKeys.size())) return;
++    std::lock_guard<std::mutex> g(inputMutex);
++    if(!run || stop || requestedKeys[key]==held) return;
++    // Never discard a release because the ordinary input queue is full.
++    inputs.push_back({held?3:4,0,0,key});
++    requestedKeys[key]=held;
++}
++}
++bool VRGetAsyncKeyState(unsigned key,bool getcurrent) {
++    if(key>=heldKeys.size()) return false;
++    return getcurrent?heldKeys[key].load():pressedKeys[key].exchange(false);
++}
++const VROriginalTransforms& VRActiveOriginalTransforms() {return activeTransforms;}
++bool VRSetOriginalTransforms(VROriginalTransforms transforms) {
++    if (!run || stop || transforms.size()>16384) return false;
++    for (auto it=transforms.begin();it!=transforms.end();) {
++        const auto& id=it->first;
++        const auto& t=it->second;
++        if (id.empty() || id.size()>8192 || !std::isfinite(t.scale) ||
++            !std::isfinite(t.offset) || t.scale<0.5f || t.scale>2.f ||
++            t.offset<-1.f || t.offset>1.f) return false;
++        if (t.scale==1.f && t.offset==0.f) it=transforms.erase(it);
++        else ++it;
++    }
++    std::lock_guard<std::mutex> lock(transformMutex);
++    if (!run || stop) return false;
++    requestedTransforms=std::move(transforms);
++    return true;
++}
++bool VRHeadless(){return headless;}
++int VRRoleOverride(const std::string& name) {
++    auto it=overrides.find(name); return it==overrides.end()?-1:it->second;
++}
++void VRPublish(VRFrame&& frame) {
++    auto f=std::make_shared<VRFrame>(std::move(frame));
++    std::lock_guard<std::mutex> g(snapshotMutex);
++    latest=std::move(f);
++}
++#define BRIDGE(name) Java_com_galgame_portalvr_krkr_KrkrNativeBridge_##name
++extern "C" {
++JNIEXPORT jboolean JNICALL BRIDGE(nativeStart)(JNIEnv* env,jobject,jstring gameDir,jint w,jint h) {
++    if(!gameDir || w<=0 || h<=0 || w>4096 || h>4096) return JNI_FALSE;
++    std::lock_guard<std::mutex> lk(lifecycle);
++    stopEngine();
++    const char* chars=env->GetStringUTFChars(gameDir,nullptr);
++    if(!chars) return JNI_FALSE;
++    std::string dir(chars); env->ReleaseStringUTFChars(gameDir,chars);
++    {std::lock_guard<std::mutex> g(snapshotMutex); status="starting";}
++    {std::lock_guard<std::mutex> g(readyMutex); ready=started=false;}
++    stop=false;
++    try {engine=std::thread(worker,std::move(dir),w,h);} catch (...) {return JNI_FALSE;}
++    std::unique_lock<std::mutex> r(readyMutex);
++    if(!readyCv.wait_for(r,std::chrono::seconds(10),[]{return ready;})) {requestStop(); return JNI_FALSE;}
++    return started?JNI_TRUE:JNI_FALSE;
++}
++JNIEXPORT jboolean JNICALL BRIDGE(nativeSetFramePeriodNanos)(JNIEnv*,jobject,jlong period) {
++    if (!VRFramePacing::validPeriod(period)) return JNI_FALSE;
++    {std::lock_guard<std::mutex> g(pacingMutex); updatePeriodNanos=period;}
++    pacingCv.notify_all();
++    return JNI_TRUE;
++}
++JNIEXPORT void JNICALL BRIDGE(nativeStop)(JNIEnv*,jobject) {std::lock_guard<std::mutex> g(lifecycle);stopEngine();}
++JNIEXPORT jboolean JNICALL BRIDGE(nativeIsRunning)(JNIEnv*,jobject) {return run?JNI_TRUE:JNI_FALSE;}
++JNIEXPORT jboolean JNICALL BRIDGE(nativePollLayers)(JNIEnv* env,jobject,jobject bg,jobject ch,jobject ui,jintArray meta) {
++    if(!meta || env->GetArrayLength(meta)<4) return JNI_FALSE;
++    std::lock_guard<std::mutex> p(pollMutex);
++    std::shared_ptr<const VRFrame> f;
++    {std::lock_guard<std::mutex> g(snapshotMutex); f=latest;}
++    // Legacy consumers still use the four-field ABI. The fifth field
++    // describes changed UI bands for immutable presentation snapshots.
++    const auto fields=env->GetArrayLength(meta);
++    const bool bands=fields>=5;
++    // UIB8 explicitly opts in to preserving the same writable UI bitmap
++    // throughout the session. All other callers receive complete bitmaps.
++    jint mode=0;
++    if (fields>=6) env->GetIntArrayRegion(meta,5,1,&mode);
++    const bool persistentUi=mode==0x55494238;
++    jint m[5]={};
++    if(f) {
++        m[1]=(f->transition ? 1 : 0) | (f->bgDepthEligible ? 2 : 0) | (f->wrapperTransition ? 4 : 0);
++        m[2]=f->width; m[3]=f->height;
++        if(consumedW!=f->width || consumedH!=f->height) {valid=0; consumedW=f->width;consumedH=f->height;}
++        jobject bm[]={bg,ch,ui};
++        for(int i=0;i<3;i++) {
++            // Preserve the last clean separated BG/CHAR layers while a wrapper crossfade runs.
++            if(f->wrapperTransition && i<2) continue;
++            // Flag an incomplete snapshot separately from a clean no-dirty poll.
++            // Successful copies are still consumed and may be coalesced by Kotlin;
++            // failed copies retry without allowing mixed-generation publication.
++            if(f->pixels[i].empty()) {m[1]|=8;continue;}
++            // Hash is only a quick rejection, never proof of unchanged pixels.
++            if(!(valid&(1<<i)) || consumed[i]!=f->hash[i] || consumedPixels[i]!=f->pixels[i]) {
++                int dirtyBands=255;
++                if (bands && i==2) {
++                    const auto& previous=consumedPixels[i];
++                    const auto& current=f->pixels[i];
++                    if ((valid&4) && f->width>0 && f->height>=8 &&
++                        previous.size()==current.size() && current.size()==size_t(f->width)*f->height*4) {
++                        // Include both rows of the bilinear footprint and
++                        // the neighbor sampled at a strip's filtering edge.
++                        const size_t stride=size_t(f->width)*4;
++                        const int border=2+(f->height+1079)/1080;
++                        dirtyBands=0;
++                        for (int band=0;band<8;++band) {
++                            const int y0=std::max(0,f->height*band/8-border);
++                            const int y1=std::min(f->height,(f->height*(band+1)+7)/8+border);
++                            if (std::memcmp(previous.data()+stride*y0,current.data()+stride*y0,stride*(y1-y0)))
++                                dirtyBands|=1<<band;
++                        }
++                    }
++                }
++                if (copyBitmap(env,bm[i],*f,i,persistentUi && i==2 ? dirtyBands : 255)) {
++                    if (bands && i==2) m[4]=dirtyBands;
++                    m[0]|=1<<i;consumed[i]=f->hash[i];consumedPixels[i]=f->pixels[i];valid|=1<<i;
++                } else m[1]|=8;
++            } else {
++                // If a full redraw happened to reproduce the same bytes,
++                // subsequent polls need only compare the shared identity.
++                consumedPixels[i]=f->pixels[i];
++            }
++        }
++    }
++    env->SetIntArrayRegion(meta,0,bands?5:4,m);
++    return m[0]?JNI_TRUE:JNI_FALSE;
++}
++JNIEXPORT void JNICALL BRIDGE(nativeInjectClick)(JNIEnv*,jobject,jfloat x,jfloat y) {if(std::isfinite(x)&&std::isfinite(y)) queue({0,std::clamp(x,0.f,1.f),std::clamp(y,0.f,1.f),0});}
++JNIEXPORT void JNICALL BRIDGE(nativeInjectHover)(JNIEnv*,jobject,jfloat x,jfloat y) {if(std::isfinite(x)&&std::isfinite(y)) queue({6,std::clamp(x,0.f,1.f),std::clamp(y,0.f,1.f),0});}
++JNIEXPORT void JNICALL BRIDGE(nativeInjectRightClick)(JNIEnv*,jobject,jfloat x,jfloat y) {if(std::isfinite(x)&&std::isfinite(y)) queue({1,std::clamp(x,0.f,1.f),std::clamp(y,0.f,1.f),0});}
++JNIEXPORT void JNICALL BRIDGE(nativeInjectKey)(JNIEnv*,jobject,jint key) {if(key>=0&&key<=65535) queue({2,0,0,key});}
++JNIEXPORT void JNICALL BRIDGE(nativeSetKeyHeld)(JNIEnv*,jobject,jint key,jboolean held) {setKeyHeld(key,held==JNI_TRUE);}
++JNIEXPORT void JNICALL BRIDGE(nativeInjectWheel)(JNIEnv*,jobject,jint delta,jfloat x,jfloat y) {
++    if(delta && std::isfinite(x) && std::isfinite(y)) queue({5,std::clamp(x,0.f,1.f),std::clamp(y,0.f,1.f),delta});
++}
++JNIEXPORT jstring JNICALL BRIDGE(nativeGetOriginalLayers)(JNIEnv* env,jobject) {
++    std::string json="[]";
++    {std::lock_guard<std::mutex> g(snapshotMutex); if (run && latest) json=latest->originalLayers;}
++    return env->NewStringUTF(json.c_str());
++}
++JNIEXPORT jboolean JNICALL BRIDGE(nativeSetOriginalLayerTransforms)(JNIEnv* env,jobject,
++        jobjectArray ids,jfloatArray scales,jfloatArray offsets) {
++    if (!ids || !scales || !offsets) return JNI_FALSE;
++    const jsize n=env->GetArrayLength(ids);
++    if (n>16384 || n!=env->GetArrayLength(scales) || n!=env->GetArrayLength(offsets)) return JNI_FALSE;
++    std::vector<jfloat> ss(n),oo(n);
++    if (n) {
++        env->GetFloatArrayRegion(scales,0,n,ss.data());
++        env->GetFloatArrayRegion(offsets,0,n,oo.data());
++        if (env->ExceptionCheck()) return JNI_FALSE;
++    }
++    VROriginalTransforms transforms;
++    for (jsize i=0;i<n;++i) {
++        auto id=static_cast<jstring>(env->GetObjectArrayElement(ids,i));
++        if (!id) return JNI_FALSE;
++        const char* chars=env->GetStringUTFChars(id,nullptr);
++        if (!chars) {env->DeleteLocalRef(id);return JNI_FALSE;}
++        std::string key(chars);
++        env->ReleaseStringUTFChars(id,chars);
++        env->DeleteLocalRef(id);
++        if (!transforms.emplace(std::move(key),VROriginalTransform{ss[i],oo[i]}).second) return JNI_FALSE;
++    }
++    return VRSetOriginalTransforms(std::move(transforms)) ? JNI_TRUE : JNI_FALSE;
++}
++JNIEXPORT jstring JNICALL BRIDGE(nativeGetLayerDebugInfo)(JNIEnv* env,jobject) {
++#ifdef KRKR_CAPTURE_DIAGNOSTICS
++    std::string s;
++    {std::lock_guard<std::mutex> g(snapshotMutex); s=latest?latest->debug:status;}
++    return env->NewStringUTF(s.c_str());
++#else
++    unsigned mask;
++    {std::lock_guard<std::mutex> g(snapshotMutex); mask=latest ? latest->captureReusedMask : 0;}
++    const auto summary=std::string("{\"captureReusedMask\":")+std::to_string(mask)+"}";
++    return env->NewStringUTF(summary.c_str());
++#endif
++}
++}
+diff --git a/environ/android/android_core.cpp b/environ/android/android_core.cpp
+--- a/environ/android/android_core.cpp
++++ b/environ/android/android_core.cpp
+@@ -3,8 +3,10 @@
+ #include "PlatformFile.h"
+ #include "WindowManager.h"
+ #include "tjsNativeMenuItem.h"
++#include "VRHost.h"
+ 
+ #include <android/asset_manager.h>
++#include <fstream>
+ #include <android/asset_manager_jni.h>
+ #include <sys/system_properties.h>
+ 
+@@ -20,6 +22,15 @@ extern "C" JNIEXPORT void JNICALL Java_org_tvp_krkrsdl3_KRKRActivity_setNativeAs
+ }
+ tTVPMemoryStream* GetResourceStream(const ttstr& filename)
+ {
++    if (!mgr) {
++        std::ifstream file("/system/fonts/NotoSansCJK-Regular.ttc",std::ios::binary|std::ios::ate);
++        if (!file) file.open("/system/fonts/Roboto-Regular.ttf",std::ios::binary|std::ios::ate);
++        if (!file) return nullptr;
++        size_t len=static_cast<size_t>(file.tellg());file.seekg(0);
++        auto* ret=new tTVPMemoryStream(nullptr,len);
++        if (!file.read(reinterpret_cast<char*>(ret->GetInternalBuffer()),len)) {delete ret;return nullptr;}
++        return ret;
++    }
+     AAsset* assetFile = AAssetManager_open(mgr, filename.AsStdString().c_str(), AASSET_MODE_BUFFER);
+     if (assetFile)
+     {
+@@ -107,6 +118,7 @@ int TVPShowSimpleInputBox(ttstr& text,
+                           const ttstr& prompt,
+                           const std::vector<ttstr>& btns)
+ {
++    if (VRHeadless()) return -1;
+     JNIEnv* env = (JNIEnv*)SDL_GetAndroidJNIEnv();
+     if (!env) return -1;
+ 
+@@ -208,6 +220,7 @@ void TVPInvokeMenu(int x, int y, void* _menu)
+                                         tTJSNC_MenuItem::ClassID, (iTJSNativeInstance**)&sdl_current_menu);
+         if (sdl_current_menu->GetChildren().empty()) return;
+     }
++    if (VRHeadless()) return;
+     JNIEnv* env = (JNIEnv*)SDL_GetAndroidJNIEnv();
+ 
+     // 构建java数据
+diff --git a/environ/sdl3/sdl3_app.cpp b/environ/sdl3/sdl3_app.cpp
+--- a/environ/sdl3/sdl3_app.cpp
++++ b/environ/sdl3/sdl3_app.cpp
+@@ -5,7 +5,16 @@
+ #include <SDL3/SDL_render.h>
+ #include <SDL3/SDL_hints.h>
+ #include <SDL3/SDL_log.h>
+-#include <SDL3/SDL_timer.h>
++#include <SDL3/SDL_timer.h>
++#ifdef KRKR_VR_HOST
++#include "VRHost.h"
++#include <SDL3/SDL_surface.h>
++#include <SDL3/SDL_audio.h>
++#include <android/log.h>
++extern void TVPUninitDirectSound();
++static int vr_width=1280, vr_height=720;
++static std::string vr_title;
++#endif
+ 
+ #include <map>
+ #include <vector>
+@@ -200,6 +209,31 @@ static bool TVPInitRenderBackend()
+     return true;
+ }
+ 
++#ifdef KRKR_VR_HOST
++bool VRBeginPlatform(int width,int height)
++{
++    SDL_SetLogPriority(SDL_LOG_CATEGORY_APPLICATION, SDL_LOG_PRIORITY_WARN);
++    vr_width=width; vr_height=height;
++    SDL_SetMainReady();
++    SDL_SetAppMetadata("KiriKiri VR","0.0.7","com.galgame.portalvr");
++    // Keep SDL audio on dummy so SDL never probes SDLActivity JNI; real playback runs via pure-NDK AAudio in sdl3_audio.cpp.
++    SDL_SetHint(SDL_HINT_AUDIO_DRIVER,"dummy");
++    if(!SDL_Init(SDL_INIT_AUDIO | SDL_INIT_EVENTS)) {
++        SDL_Log("VR SDL init failed: %s",SDL_GetError());
++        return false;
++    }
++    // Do not create an SDL_Renderer even with a surface: its Android driver
++    // probes the Activity lifecycle. All scene textures are engine CPU buffers.
++    krkrsdl3::TVPSetRenderBackend(new krkrsdl3::SWRenderBackend());
++    return true;
++}
++void VREndPlatform()
++{
++    TVPUninitDirectSound();
++    krkrsdl3::TVPShutdownRenderBackend();
++    SDL_Quit();
++}
++#endif
+ SDL_AppResult SDL_AppInit(void** appstate, int argc, char* argv[])
+ {
+     // exeName gameNamey args
+@@ -861,41 +895,62 @@ void SDL_AppQuit(void* appstate, SDL_AppResult result)
+     TVPClearAllArguments();
+ }
+ 
+-void TVPSetWindowTitle(const char* title)
+-{
++void TVPSetWindowTitle(const char* title)
++{
++#ifdef KRKR_VR_HOST
++    if (VRHeadless()) {vr_title=title?title:"";return;}
++#endif
+     if (!tvp_window)
+         return;
+     const char* override_title = SDL_getenv("KRKR_WINDOW_TITLE");
+     SDL_SetWindowTitle(tvp_window, (override_title && *override_title) ? override_title : title);
+ }
+ 
+-std::string TVPGetWindowTitle()
+-{
++std::string TVPGetWindowTitle()
++{
++#ifdef KRKR_VR_HOST
++    if (VRHeadless()) return vr_title;
++#endif
+     return SDL_GetWindowTitle(tvp_window);
+ }
+ 
+-void TVPSetWindowFullscreen(bool isFullscreen)
+-{
++void TVPSetWindowFullscreen(bool isFullscreen)
++{
++#ifdef KRKR_VR_HOST
++    if (VRHeadless()) return;
++#endif
+     SDL_SetWindowFullscreen(tvp_window, isFullscreen);
+ }
+ 
+-void TVPGetWindowSize(int* w, int* h)
+-{
++void TVPGetWindowSize(int* w, int* h)
++{
++#ifdef KRKR_VR_HOST
++    if (VRHeadless()) {if(w)*w=vr_width;if(h)*h=vr_height;return;}
++#endif
+     SDL_GetWindowSize(tvp_window, w, h);
+ }
+ 
+-void TVPGetWindowSizeInPixels(int* w, int* h)
+-{
++void TVPGetWindowSizeInPixels(int* w, int* h)
++{
++#ifdef KRKR_VR_HOST
++    if (VRHeadless()) {if(w)*w=vr_width;if(h)*h=vr_height;return;}
++#endif
+     SDL_GetWindowSizeInPixels(tvp_window, w, h);
+ }
+ 
+-void TVPSetWindowSize(int w, int h)
+-{
++void TVPSetWindowSize(int w, int h)
++{
++#ifdef KRKR_VR_HOST
++    if (VRHeadless()) {vr_width=w;vr_height=h;return;}
++#endif
+     SDL_SetWindowSize(tvp_window, w, h);
+ }
+ 
+-int TVPDrawSceneOnce(int interval)
+-{
++int TVPDrawSceneOnce(int interval)
++{
++#ifdef KRKR_VR_HOST
++    if (VRHeadless()) {if(Application) Application->Run();SDL_Delay(interval);return 0;}
++#endif
+     static tjs_uint64 lastTick = TVPGetRoughTickCount();
+     tjs_uint64 curTick = TVPGetRoughTickCount();
+     int remain = interval - (curTick - lastTick);
+@@ -916,13 +971,19 @@ int TVPDrawSceneOnce(int interval)
+     }
+ }
+ 
+-void TVPShowIME(int x, int y, int w, int h)
+-{
++void TVPShowIME(int x, int y, int w, int h)
++{
++#ifdef KRKR_VR_HOST
++    if (VRHeadless()) return;
++#endif
+     SDL_StartTextInput(tvp_window);
+ }
+ 
+-void TVPHideIME()
+-{
++void TVPHideIME()
++{
++#ifdef KRKR_VR_HOST
++    if (VRHeadless()) return;
++#endif
+     SDL_StopTextInput(tvp_window);
+ }
+ 
+@@ -1085,8 +1146,11 @@ std::vector<std::string> TVPListAllRenderBackend()
+     return backends;
+ }
+ 
+-void TVPCreateTextureBackend(TVPSprite& sp)
+-{
++void TVPCreateTextureBackend(TVPSprite& sp)
++{
++#ifdef KRKR_VR_HOST
++    if (VRHeadless()) {sp.texture=new uint8_t(0);return;}
++#endif
+     sp.texture = SDL_CreateTexture(tvp_renderer, SDL_PIXELFORMAT_ABGR8888,
+                                              SDL_TEXTUREACCESS_STREAMING, sp.width, sp.height);
+     SDL_BlendMode customBlendMode =
+@@ -1100,18 +1164,27 @@ void TVPCreateTextureBackend(TVPSprite& sp)
+     SDL_SetTextureBlendMode((SDL_Texture*)sp.texture, customBlendMode);
+ }
+ 
+-void TVPUpdateTextureBackend(TVPSprite* sp, uint8_t* buff, int width, int height, int pitch)
+-{
++void TVPUpdateTextureBackend(TVPSprite* sp, uint8_t* buff, int width, int height, int pitch)
++{
++#ifdef KRKR_VR_HOST
++    if (VRHeadless()) return;
++#endif
+     SDL_UpdateTexture((SDL_Texture*)sp->texture, nullptr, buff, pitch);
+ }
+ 
+-void TVPDestroyTextureBackend(TVPSprite* sp)
+-{
++void TVPDestroyTextureBackend(TVPSprite* sp)
++{
++#ifdef KRKR_VR_HOST
++    if (VRHeadless()) {delete static_cast<uint8_t*>(sp->texture);sp->texture=nullptr;return;}
++#endif
+     SDL_DestroyTexture((SDL_Texture*)sp->texture);
+ }
+ 
+-void TVPRenderTextureBackend(TVPSprite* sp, int posX, int posY, int width, int height)
+-{
++void TVPRenderTextureBackend(TVPSprite* sp, int posX, int posY, int width, int height)
++{
++#ifdef KRKR_VR_HOST
++    if (VRHeadless()) return;
++#endif
+     SDL_FRect rectBuff;
+     rectBuff.x = posX;
+     rectBuff.y = posY;
+@@ -1128,18 +1201,27 @@ bool TVPSoftwareRenderBackendAvailable()
+     return true;
+ }
+ 
+-void TVPRenderClearBackend()
+-{
++void TVPRenderClearBackend()
++{
++#ifdef KRKR_VR_HOST
++    if (VRHeadless()) return;
++#endif
+     SDL_SetRenderDrawColor(tvp_renderer, 0, 0, 0, 0);
+     SDL_RenderClear(tvp_renderer);
+ }
+ 
+-void TVPRenderPresentBackend()
+-{
++void TVPRenderPresentBackend()
++{
++#ifdef KRKR_VR_HOST
++    if (VRHeadless()) return;
++#endif
+     SDL_RenderPresent(tvp_renderer);
+ }
+ 
+-void TVPSwapBuffersBackend()
+-{
++void TVPSwapBuffersBackend()
++{
++#ifdef KRKR_VR_HOST
++    if (VRHeadless()) return;
++#endif
+     SDL_GL_SwapWindow(tvp_window);
+ }
+diff --git a/environ/sdl3/sdl3_audio.cpp b/environ/sdl3/sdl3_audio.cpp
+--- a/environ/sdl3/sdl3_audio.cpp
++++ b/environ/sdl3/sdl3_audio.cpp
+@@ -12,6 +12,12 @@
+ #include <SDL3/SDL_audio.h>
+ #include <SDL3/SDL_log.h>
+ #include <SDL3/SDL_init.h>
++#ifdef KRKR_VR_HOST
++#include <aaudio/AAudio.h>
++#include <android/log.h>
++#include <atomic>
++#include <cstring>
++#endif
+ 
+ // 所有音效共用同一个 SDL 播放设备。每个音效各开一个设备会反复重建
+ // CoreAudio 通路，播语音时能听到明显的断续。
+@@ -23,6 +29,13 @@ static constexpr size_t TVP_AUDIO_STREAM_POOL = 8;
+ static std::mutex g_audio_dev_mtx;
+ static int g_active_streams = 0;
+ 
++#ifdef KRKR_VR_HOST
++class tTVPSoundBufferSDL;
++static AAudioStream* g_aaudio_stream = nullptr;
++static SDL_AudioSpec g_vr_out_spec{SDL_AUDIO_S16LE, 2, 48000};
++static std::vector<tTVPSoundBufferSDL*> g_vr_buffers;
++#endif
++
+ class tTVPSoundBufferSDL : public iTVPSoundBuffer
+ {
+ public:
+@@ -120,6 +133,19 @@ public:
+             return false;
+         }
+ 
++#ifdef KRKR_VR_HOST
++        {
++            std::lock_guard<std::mutex> lock(g_audio_dev_mtx);
++            _stream = SDL_CreateAudioStream(&spec, &g_vr_out_spec);
++            if (!_stream)
++            {
++                delete this;
++                return false;
++            }
++            g_vr_buffers.push_back(this);
++        }
++        return true;
++#else
+         // 语音播放期间不要重开设备或重新绑定 CoreAudio 通路，优先复用共享设备。
+         {
+             std::lock_guard<std::mutex> lock(g_audio_dev_mtx);
+@@ -150,12 +176,24 @@ public:
+             return false;
+         }
+         return true;
++#endif
+     }
+ 
+     virtual ~tTVPSoundBufferSDL()
+     {
+         Stop();
+ 
++#ifdef KRKR_VR_HOST
++        {
++            std::lock_guard<std::mutex> lock(g_audio_dev_mtx);
++            g_vr_buffers.erase(std::remove(g_vr_buffers.begin(), g_vr_buffers.end(), this), g_vr_buffers.end());
++            if (_stream)
++            {
++                SDL_DestroyAudioStream(_stream);
++                _stream = nullptr;
++            }
++        }
++#else
+         if (_stream)
+         {
+             SDL_SetAudioStreamGetCallback(_stream, nullptr, nullptr);
+@@ -169,6 +207,7 @@ public:
+             else
+                 SDL_DestroyAudioStream(_stream);
+         }
++#endif
+         // 共享设备由 TVPUninitDirectSound 统一关闭。
+         delete[] _bufferSizeCache;
+     }
+@@ -183,10 +222,12 @@ public:
+         {
+             std::lock_guard<std::mutex> lk(g_audio_dev_mtx);
+             ++g_active_streams;
++            _playing = true;
++#ifndef KRKR_VR_HOST
+             if (g_active_streams == 1 && g_shared_device)
+                 SDL_ResumeAudioDevice(g_shared_device);
++#endif
+         }
+-        _playing = true;
+     }
+     virtual void Pause() override
+     {
+@@ -194,12 +235,14 @@ public:
+             return;
+         {
+             std::lock_guard<std::mutex> lk(g_audio_dev_mtx);
++            _playing = false;
+             if (g_active_streams > 0)
+                 --g_active_streams;
++#ifndef KRKR_VR_HOST
+             if (g_active_streams == 0 && g_shared_device)
+                 SDL_PauseAudioDevice(g_shared_device);
++#endif
+         }
+-        _playing = false;
+     }
+ 
+     virtual void Stop() override
+@@ -285,9 +328,85 @@ public:
+     }
+ };
+ 
++#ifdef KRKR_VR_HOST
++static aaudio_data_callback_result_t vrAAudioCallback(
++    AAudioStream* /*stream*/, void* /*userData*/, void* audioData, int32_t numFrames)
++{
++    auto* out16 = static_cast<int16_t*>(audioData);
++    const int32_t numSamples = numFrames * 2;
++    std::memset(out16, 0, size_t(numSamples) * sizeof(int16_t));
++    std::unique_lock<std::mutex> lock(g_audio_dev_mtx, std::try_to_lock);
++    if (!lock.owns_lock() || g_vr_buffers.empty())
++        return AAUDIO_CALLBACK_RESULT_CONTINUE;
++
++    static thread_local std::vector<int32_t> mix;
++    static thread_local std::vector<int16_t> tmp;
++    if (int32_t(mix.size()) < numSamples) mix.resize(size_t(numSamples));
++    if (int32_t(tmp.size()) < numSamples) tmp.resize(size_t(numSamples));
++    std::fill_n(mix.data(), numSamples, 0);
++
++    bool any = false;
++    const int reqBytes = numSamples * int(sizeof(int16_t));
++    for (auto* b : g_vr_buffers)
++    {
++        if (!b || !b->_playing || !b->_stream) continue;
++        int got = SDL_GetAudioStreamData(b->_stream, tmp.data(), reqBytes);
++        if (got <= 0) continue;
++        const int samples = got / int(sizeof(int16_t));
++        for (int i = 0; i < samples; ++i) mix[i] += tmp[i];
++        any = true;
++    }
++    if (any)
++    {
++        for (int32_t i = 0; i < numSamples; ++i)
++        {
++            int32_t v = mix[i];
++            if (v > 32767) v = 32767;
++            else if (v < -32768) v = -32768;
++            out16[i] = int16_t(v);
++        }
++    }
++    return AAUDIO_CALLBACK_RESULT_CONTINUE;
++}
++#endif
++
+ void TVPInitDirectSound(int freq)
+ {
+     std::lock_guard<std::mutex> lock(g_audio_dev_mtx);
++#ifdef KRKR_VR_HOST
++    if (g_aaudio_stream)
++        return;
++    AAudioStreamBuilder* builder = nullptr;
++    aaudio_result_t res = AAudio_createStreamBuilder(&builder);
++    if (res != AAUDIO_OK || !builder)
++    {
++        __android_log_print(ANDROID_LOG_ERROR, "KrkrVR", "AAudio_createStreamBuilder failed: %d", res);
++        return;
++    }
++    AAudioStreamBuilder_setDirection(builder, AAUDIO_DIRECTION_OUTPUT);
++    AAudioStreamBuilder_setFormat(builder, AAUDIO_FORMAT_PCM_I16);
++    AAudioStreamBuilder_setChannelCount(builder, 2);
++    AAudioStreamBuilder_setSampleRate(builder, freq > 0 ? freq : 48000);
++    AAudioStreamBuilder_setUsage(builder, AAUDIO_USAGE_GAME);
++    AAudioStreamBuilder_setContentType(builder, AAUDIO_CONTENT_TYPE_MUSIC);
++    AAudioStreamBuilder_setSharingMode(builder, AAUDIO_SHARING_MODE_SHARED);
++    AAudioStreamBuilder_setPerformanceMode(builder, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
++    AAudioStreamBuilder_setDataCallback(builder, vrAAudioCallback, nullptr);
++    res = AAudioStreamBuilder_openStream(builder, &g_aaudio_stream);
++    AAudioStreamBuilder_delete(builder);
++    if (res != AAUDIO_OK || !g_aaudio_stream)
++    {
++        __android_log_print(ANDROID_LOG_ERROR, "KrkrVR", "AAudio openStream failed: %d", res);
++        g_aaudio_stream = nullptr;
++        return;
++    }
++    g_vr_out_spec.format = SDL_AUDIO_S16LE;
++    g_vr_out_spec.channels = AAudioStream_getChannelCount(g_aaudio_stream);
++    g_vr_out_spec.freq = AAudioStream_getSampleRate(g_aaudio_stream);
++    if (AAudioStream_requestStart(g_aaudio_stream) != AAUDIO_OK)
++        __android_log_print(ANDROID_LOG_ERROR, "KrkrVR", "AAudio start failed");
++    return;
++#else
+     if (g_shared_device)
+         return;
+ 
+@@ -313,10 +432,26 @@ void TVPInitDirectSound(int freq)
+         }
+         g_idle_streams.push_back(stream);
+     }
++#endif
+ }
+ 
+ void TVPUninitDirectSound()
+ {
++#ifdef KRKR_VR_HOST
++    AAudioStream* toClose = nullptr;
++    {
++        std::lock_guard<std::mutex> lock(g_audio_dev_mtx);
++        toClose = g_aaudio_stream;
++        g_aaudio_stream = nullptr;
++        g_active_streams = 0;
++    }
++    if (toClose)
++    {
++        AAudioStream_requestStop(toClose);
++        AAudioStream_close(toClose);
++    }
++    return;
++#else
+     std::lock_guard<std::mutex> lock(g_audio_dev_mtx);
+     for (auto* stream : g_idle_streams)
+         SDL_DestroyAudioStream(stream);
+@@ -325,6 +460,7 @@ void TVPUninitDirectSound()
+         SDL_CloseAudioDevice(g_shared_device);
+     g_shared_device = 0;
+     g_active_streams = 0;
++#endif
+ }
+ 
+ iTVPSoundBuffer* TVPCreateSoundBuffer(tTVPWaveFormat& fmt, int bufcount)
+diff --git a/environ/sdl3/sdl3_dialog.cpp b/environ/sdl3/sdl3_dialog.cpp
+--- a/environ/sdl3/sdl3_dialog.cpp
++++ b/environ/sdl3/sdl3_dialog.cpp
+@@ -3,6 +3,9 @@
+ #include "Platform.h"
+ #include "PlatformAutoTest.h"
+ #include "TVPDebug.h"
++#ifdef KRKR_VR_HOST
++#include "VRHost.h"
++#endif
+ 
+ #include <SDL3/SDL_log.h>
+ #include <SDL3/SDL_timer.h>
+@@ -46,6 +49,9 @@ int TVPShowSimpleMessageBox(const ttstr& text,
+                             const ttstr& caption,
+                             const std::vector<ttstr>& vecButtons)
+ {
++#ifdef KRKR_VR_HOST
++    if (VRHeadless()) return 0;
++#endif
+     int autoResult = 0;
+     if (TVPAutoTestDismissDialog(text, caption, autoResult))
+         return autoResult;
+diff --git a/environ/sdl3/sdl3_file.cpp b/environ/sdl3/sdl3_file.cpp
+--- a/environ/sdl3/sdl3_file.cpp
++++ b/environ/sdl3/sdl3_file.cpp
+@@ -9,6 +9,7 @@
+ 
+ #include <SDL3/SDL_iostream.h>
+ #include <SDL3/SDL_filesystem.h>
++#include "VRFile.h"
+ 
+ //---------------------------------------------------------------------------
+ static ttstr TVPLocalExtractFilePath(const ttstr& name)
+diff --git a/environ/sdl3/sdl3_utils.cpp b/environ/sdl3/sdl3_utils.cpp
+--- a/environ/sdl3/sdl3_utils.cpp
++++ b/environ/sdl3/sdl3_utils.cpp
+@@ -2,6 +2,8 @@
+ 
+ #include "Platform.h"
+ #include "PlatformFile.h"
++#include "PlatformView.h"
++#include "VRHost.h"
+ 
+ #include <SDL3/SDL_locale.h>
+ #include <SDL3/SDL_log.h>
+@@ -9,6 +11,7 @@
+ #include <SDL3/SDL_misc.h>
+ #include <SDL3/SDL_timer.h>
+ #include <SDL3/SDL_filesystem.h>
++#include "VRFile.h"
+ #include <SDL3/SDL_video.h>
+ #include <SDL3/SDL_keyboard.h>
+ 
+@@ -34,6 +37,9 @@ bool TVP_stat(const char* name, tTVP_stat& s)
+ 
+ int tTVPScreen::GetWidth()
+ {
++#ifdef KRKR_VR_HOST
++    if (VRHeadless()) {int w=0,h=0;TVPGetWindowSize(&w,&h);return w;}
++#endif
+     SDL_DisplayID display = SDL_GetPrimaryDisplay();
+     const SDL_DisplayMode* mode = SDL_GetCurrentDisplayMode(display);
+     return mode ? mode->w : 0;
+@@ -41,6 +47,9 @@ int tTVPScreen::GetWidth()
+ 
+ int tTVPScreen::GetHeight()
+ {
++#ifdef KRKR_VR_HOST
++    if (VRHeadless()) {int w=0,h=0;TVPGetWindowSize(&w,&h);return h;}
++#endif
+     SDL_DisplayID display = SDL_GetPrimaryDisplay();
+     const SDL_DisplayMode* mode = SDL_GetCurrentDisplayMode(display);
+     return mode ? mode->h : 0;
+@@ -102,6 +111,9 @@ ttstr TVPGetPlatformName()
+ 
+ std::string TVPGetCurrentLanguage()
+ {
++#ifdef KRKR_VR_HOST
++    if (VRHeadless()) return "en_US";
++#endif
+     SDL_Locale** locales;
+     int count;
+     locales = SDL_GetPreferredLocales(&count);
+diff --git a/tjs2/tjs.h b/tjs2/tjs.h
+--- a/tjs2/tjs.h
++++ b/tjs2/tjs.h
+@@ -298,6 +298,7 @@ public:
+         {
+             freeStack[i] = i;
+         }
++        size = initialCapacity;
+         head = initialCapacity;
+         freeStackSize = initialCapacity;
+     }
+@@ -340,13 +341,15 @@ public:
+         }
+ 
+         // 重置空闲栈
+-        size_t stackSize = freeStackSize.load(std::memory_order_acquire);
++        size_t stackSize = slots.size();
++        if(freeStack.size()<stackSize) freeStack.resize(stackSize);
++        freeStackSize.store(freeStack.size(),std::memory_order_release);
+         for (size_t i = 0; i < stackSize; ++i)
+         {
+             freeStack[i] = i;
+         }
+         head.store(stackSize, std::memory_order_release);
+-        size.store(0, std::memory_order_release);
++        size.store(slots.size(), std::memory_order_release);
+     }
+ 
+     template<typename Func>
+diff --git a/core/script/tjsNativeLayer.h b/core/script/tjsNativeLayer.h
+--- a/core/script/tjsNativeLayer.h
++++ b/core/script/tjsNativeLayer.h
+@@ -168,6 +168,11 @@
+ 
+     //---------------------------------------------- object lifetime stuff --
+ public:
++#ifdef KRKR_VR_HOST
++    // Stable relative creation order of same-named siblings, not an exported ID.
++    // The serialized identity is the authored ancestry + sibling rank.
++    unsigned long long VROriginalSequence=0;
++#endif
+     tTJSNI_BaseLayer(void);
+     ~tTJSNI_BaseLayer();
+     tjs_error Construct(tjs_int numparams, tTJSVariant** param, iTJSDispatch2* tjs_obj) override;
+@@ -570,7 +575,11 @@
+                              tjs_int y,
+                              tTJSNI_BaseLayer** lay,
+                              const tTJSNI_BaseLayer* except = NULL,
+-                             bool get_disabled = false);
++                             bool get_disabled = false
++#ifdef KRKR_VR_HOST
++                             , bool presentation = false
++#endif
++                             );
+ 
+ public:
+     tTJSNI_BaseLayer* GetMostFrontChildAt(tjs_int x,
+diff --git a/environ/android/android_video.cpp b/environ/android/android_video.cpp
+--- a/environ/android/android_video.cpp
++++ b/environ/android/android_video.cpp
+@@ -11,6 +11,10 @@
+ #include "LayerBitmap.h"
+ #include "TVPEvent.h"
+ #include "TVPCompositor.h"
++#ifdef KRKR_VR_HOST
++#include "VRHost.h"
++#include "VRMovieOverlay.h"
++#endif
+ 
+ #include <media/NdkMediaCodec.h>
+ #include <media/NdkMediaExtractor.h>
+@@ -18,6 +22,7 @@
+ #include <media/NdkMediaDataSource.h>
+ 
+ #include <thread>
++#include <memory>
+ #include <vector>
+ #include <atomic>
+ #include <chrono>
+@@ -149,7 +154,6 @@ class AndroidVideoPlayer : public OverlayVideoPlayer, public LayerVideoPlayer,
+     tTVPBaseTexture* bmp[2] = {};
+     long bmpSize = 0;
+ 
+-    std::vector<uint8_t> rgbaScratch;
+ 
+ public:
+     AndroidVideoPlayer(TVPVideoEventCallback callback, void* ctx) : cb(callback), cbctx(ctx) {}
+@@ -166,6 +170,9 @@ public:
+     {
+         if (!notifyEnabled)
+             return;
++#ifdef KRKR_VR_HOST
++        if (VRHeadless() && !layerMode && paused) return;
++#endif
+         if (layerMode)
+         {
+             bool hasFrame;
+@@ -189,6 +196,14 @@ public:
+         VideoFrame& f = frames[readIdx];
+         if (!f.rgba)
+             return;
++#ifdef KRKR_VR_HOST
++        if (VRHeadless()) {
++            vrmovie::present(this, f.rgba, f.w, f.h, overlayVisible, krkrsdl3::TVPGetStretchMode());
++            readIdx = (readIdx + 1) % MAX_FRAMES;
++            frameCount--;
++            return;
++        }
++#endif
+         if (!overlaySprite)
+         {
+             overlaySprite = new TVPSprite;
+@@ -512,8 +527,6 @@ public:
+                     else if (AMediaFormat_getFloat(fmt, AMEDIAFORMAT_KEY_FRAME_RATE, &fpsFloat) &&
+                              fpsFloat > 0.1f)
+                         vFrameRate = fpsFloat;
+-                    if (vWidth > 0 && vHeight > 0)
+-                        rgbaScratch.resize(vWidth * vHeight * 4);
+                 }
+             } else if (strncmp(mime, "audio/", 6) == 0 && audioTrackIdx < 0) {
+                 audioTrackIdx = i;
+@@ -535,6 +548,9 @@ public:
+ 
+     void Close()
+     {
++#ifdef KRKR_VR_HOST
++        vrmovie::remove(this);
++#endif
+         notifyEnabled = false;
+         if (continuousHook)
+         {
+@@ -569,8 +585,9 @@ public:
+     {
+         if (!extractor) return;
+         int vW = vWidth, vH = vHeight;
+-        std::vector<uint8_t> rgbaBuf;
+-        if (vW > 0 && vH > 0) rgbaBuf.resize(vW * vH * 4);
++        // Decode into an owned spare. Swap with the queue slot under the
++        // lock, so no full-frame copy or color conversion holds up playback.
++        std::unique_ptr<uint8_t[]> rgbaBuf;
+ 
+         AMediaCodecBufferInfo vInfo = {};
+         bool inputDone = false, outputDone = false;
+@@ -583,7 +600,7 @@ public:
+                 AMediaExtractor_seekTo(extractor, seekUs, AMEDIAEXTRACTOR_SEEK_CLOSEST_SYNC);
+                 seekAudioUs = seekUs;
+                 inputDone = false; vDecodeDone = false; vEosQueued = false; outputDone = false;
+-                { tTJSCriticalSectionHolder lk(frameMtx); frameCount = 0; }
++                { tTJSCriticalSectionHolder lk(frameMtx); frameCount = 0; readIdx = writeIdx; }
+                 ended = false;
+                 pacePtsUs = -1;
+                 paceWall = std::chrono::steady_clock::now();
+@@ -660,17 +677,22 @@ public:
+                                 }
+                                 if (stride <= 0) stride = vW;
+                                 if (sliceH <= 0) sliceH = vH;
+-                                YuvToRGBA(buf, stride, sliceH, cf, rgbaBuf.data(), vW, vH);
++                                if (!rgbaBuf) rgbaBuf.reset(new uint8_t[size_t(vW) * vH * 4]);
++                                YuvToRGBA(buf, stride, sliceH, cf, rgbaBuf.get(), vW, vH);
+ 
+-                                { tTJSCriticalSectionHolder lk(frameMtx);
++                                tTJSCriticalSectionHolder lk(frameMtx);
++                                if (seekTargetUs < 0) {
+                                   if (frameCount >= MAX_FRAMES) { readIdx = (readIdx + 1) % MAX_FRAMES; frameCount--; }
+                                   VideoFrame& f = frames[writeIdx];
+-                                  if (!f.rgba) f.rgba = new uint8_t[vW * vH * 4];
+-                                  memcpy(f.rgba, rgbaBuf.data(), vW * vH * 4);
++                                  if (f.rgba && (f.w != vW || f.h != vH)) { delete[] f.rgba; f.rgba = nullptr; }
++                                  auto* spare = f.rgba;
++                                  f.rgba = rgbaBuf.release();
++                                  rgbaBuf.reset(spare);
+                                   f.w = vW; f.h = vH; f.pts = vInfo.presentationTimeUs;
+-                                  writeIdx = (writeIdx + 1) % MAX_FRAMES; frameCount++; }
+-                                lastPtsUs = vInfo.presentationTimeUs;
+-                                pendingFrame = (int)(vInfo.presentationTimeUs * vFrameRate / 1000000.0);
++                                  writeIdx = (writeIdx + 1) % MAX_FRAMES; frameCount++;
++                                  lastPtsUs = vInfo.presentationTimeUs;
++                                  pendingFrame = (int)(vInfo.presentationTimeUs * vFrameRate / 1000000.0);
++                                }
+                             }
+                         }
+                     }
+@@ -680,7 +702,7 @@ public:
+                     if (fmt) {
+                         AMediaFormat_getInt32(fmt, AMEDIAFORMAT_KEY_WIDTH, &vW);
+                         AMediaFormat_getInt32(fmt, AMEDIAFORMAT_KEY_HEIGHT, &vH);
+-                        rgbaBuf.resize(vW * vH * 4);
++                        rgbaBuf.reset();
+                         AMediaFormat_delete(fmt);
+                     }
+                 }
+@@ -711,6 +733,9 @@ public:
+         if (layerMode)
+             return; // 图层模式由 tTJSNI_VideoOverlay 自己控制可见性
+         overlayVisible = b;
++#ifdef KRKR_VR_HOST
++        vrmovie::setVisible(this, b);
++#endif
+         if (overlaySprite)
+             overlaySprite->isVisible = b;
+     }
+@@ -722,8 +747,11 @@ public:
+             TVPAddContinuousEventHook(this);
+             continuousHook = true;
+         }
+-        if (ended) { seekTargetUs = 0; seekAudioUs = 0; ended = false; }
++        if (ended) { RequestSeek(0); ended = false; }
+         overlayVisible = true;
++#ifdef KRKR_VR_HOST
++        vrmovie::setVisible(this, true);
++#endif
+         if (overlaySprite)
+             overlaySprite->isVisible = true;
+         if (sound)
+@@ -734,9 +762,11 @@ public:
+     void Stop() override
+     {
+         playing = false; paused = false; ended = true;
+-        seekTargetUs = 0;
+-        seekAudioUs = 0;
++        RequestSeek(0);
+         overlayVisible = false;
++#ifdef KRKR_VR_HOST
++        vrmovie::remove(this);
++#endif
+         if (overlaySprite)
+             overlaySprite->isVisible = false;
+         if (sound)
+@@ -753,8 +783,7 @@ public:
+     void SetPosition(uint64_t tick) override
+     {
+         // tick in ms -> us
+-        seekTargetUs = (int64_t)tick * 1000;
+-        seekAudioUs = seekTargetUs.load();
++        RequestSeek((int64_t)tick * 1000);
+     }
+ 
+     void GetPosition(uint64_t* tick) override
+@@ -772,14 +801,28 @@ public:
+         else              *s = vsStopped;
+     }
+ 
+-    void Rewind() override { seekTargetUs = 0; seekAudioUs = 0; ended = false; }
++    void RequestSeek(int64_t microseconds)
++    {
++        // Reopening the same TJS movie reuses a paused decoder. Its last
++        // presented image and already-queued pre-seek frames belong to the
++        // previous playback, even if the first new image has not arrived yet.
++        tTJSCriticalSectionHolder lk(frameMtx);
++        frameCount = 0;
++        readIdx = writeIdx;
++        seekTargetUs = microseconds;
++        seekAudioUs = microseconds;
++#ifdef KRKR_VR_HOST
++        if (VRHeadless() && !layerMode) vrmovie::remove(this);
++#endif
++    }
++
++    void Rewind() override { RequestSeek(0); ended = false; }
+ 
+     void SetFrame(int f) override
+     {
+         if (vFrameRate > 0)
+         {
+-            seekTargetUs = (int64_t)(f * 1000000.0 / vFrameRate);
+-            seekAudioUs = seekTargetUs.load();
++            RequestSeek((int64_t)(f * 1000000.0 / vFrameRate));
+         }
+     }
+     void GetFrame(int* f) override
+diff --git a/environ/android/VRMovieOverlay.h b/environ/android/VRMovieOverlay.h
+new file mode 100644
+--- /dev/null
++++ b/environ/android/VRMovieOverlay.h
+@@ -0,0 +1,105 @@
++#pragma once
++
++// The Android decoder supplies straight RGBA on the engine thread. Spatial
++// polls independently of KRKR layer invalidations, as the SDL overlay does.
++#include <android/bitmap.h>
++#include <android/log.h>
++#include <jni.h>
++#include <algorithm>
++#include <cstdint>
++#include <cstring>
++#include <memory>
++#include <mutex>
++#include <vector>
++
++namespace vrmovie {
++struct Picture {
++    std::unique_ptr<uint8_t[]> rgba;
++    int width, height;
++    bool stretch;
++    jlong revision;
++};
++struct Overlay {
++    const void* owner;
++    bool visible;
++    std::shared_ptr<Picture> picture;
++};
++static std::mutex mutex;
++static std::vector<Overlay> overlays; // SDL joins sprites in first-frame order.
++static jlong sequence = 0;
++
++static void present(const void* owner, uint8_t*& pixels, int w, int h, bool visible, bool stretch) {
++    std::lock_guard<std::mutex> lock(mutex);
++    auto slot = std::find_if(overlays.begin(), overlays.end(), [owner](const Overlay& o){ return o.owner == owner; });
++    if (slot == overlays.end()) {
++        overlays.push_back({owner, visible, {}});
++        slot = overlays.end() - 1;
++    }
++    auto next = std::make_shared<Picture>();
++    next->width = w;
++    next->height = h;
++    next->stretch = stretch;
++    next->revision = ++sequence;
++    next->rgba.reset(pixels);
++    // current() acquires readers under the same lock. Reclaim only if no
++    // JNI reader is copying the previous image and the slot size matches.
++    auto& previous = slot->picture;
++    pixels = previous && previous.use_count() == 1 && previous->width == w && previous->height == h
++        ? previous->rgba.release() : nullptr;
++    slot->visible = visible;
++    slot->picture = std::move(next);
++}
++
++static void setVisible(const void* owner, bool visible) {
++    std::lock_guard<std::mutex> lock(mutex);
++    for (auto& overlay : overlays) if (overlay.owner == owner) overlay.visible = visible;
++}
++
++static void remove(const void* owner) {
++    std::lock_guard<std::mutex> lock(mutex);
++    overlays.erase(std::remove_if(overlays.begin(), overlays.end(),
++        [owner](const Overlay& o){ return o.owner == owner; }), overlays.end());
++}
++
++static std::shared_ptr<const Picture> current() {
++    std::lock_guard<std::mutex> lock(mutex);
++    for (auto it = overlays.rbegin(); it != overlays.rend(); ++it)
++        if (it->visible) return it->picture;
++    return {};
++}
++}
++
++// A force-shutdown may bypass the TJS overlay's ordinary close callback.
++void VRResetMovieOverlays() {
++    std::lock_guard<std::mutex> lock(vrmovie::mutex);
++    vrmovie::overlays.clear();
++}
++
++extern "C" JNIEXPORT jlong JNICALL
++Java_com_galgame_portalvr_krkr_KrkrMovieOverlay_nativeFrameInfo(JNIEnv* env, jobject, jlong shown, jintArray size) {
++    auto pic = vrmovie::current();
++    if (!pic) return 0;
++    if (pic->revision != shown && size && env->GetArrayLength(size) >= 3) {
++        jint info[] = {pic->width, pic->height, pic->stretch ? 1 : 0};
++        env->SetIntArrayRegion(size, 0, 3, info);
++    }
++    return pic->revision;
++}
++
++extern "C" JNIEXPORT jboolean JNICALL
++Java_com_galgame_portalvr_krkr_KrkrMovieOverlay_nativeCopyFrame(JNIEnv* env, jobject, jlong revision, jobject bitmap) {
++    auto pic = vrmovie::current();
++    AndroidBitmapInfo info{};
++    if (!pic || pic->revision != revision || !bitmap ||
++        AndroidBitmap_getInfo(env, bitmap, &info) != ANDROID_BITMAP_RESULT_SUCCESS ||
++        info.format != ANDROID_BITMAP_FORMAT_RGBA_8888 || int(info.width) != pic->width ||
++        int(info.height) != pic->height || info.stride < info.width * 4) return JNI_FALSE;
++    void* dst = nullptr;
++    if (AndroidBitmap_lockPixels(env, bitmap, &dst) != ANDROID_BITMAP_RESULT_SUCCESS) return JNI_FALSE;
++    const size_t row = size_t(info.width) * 4;
++    if (info.stride == row) std::memcpy(dst, pic->rgba.get(), row * info.height);
++    else for (uint32_t y = 0; y < info.height; ++y)
++        std::memcpy(static_cast<uint8_t*>(dst) + size_t(y) * info.stride, pic->rgba.get() + y * row, row);
++    AndroidBitmap_unlockPixels(env, bitmap);
++    return JNI_TRUE;
++}
+diff --git a/environ/VRCaptureRows.h b/environ/VRCaptureRows.h
+new file mode 100644
+--- /dev/null
++++ b/environ/VRCaptureRows.h
+@@ -0,0 +1,8 @@
++#pragma once
++// Exact (not hashed) row evidence for a direct software draw. A new recipe
++// initializes the evidence; a stable recipe checks bytes before updating.
++inline bool VRRefreshSourceRow(void* saved,const void* source,__SIZE_TYPE__ size,bool compare) {
++    if(compare && __builtin_memcmp(saved,source,size)==0) return true;
++    __builtin_memcpy(saved,source,size);
++    return false;
++}
+diff --git a/core/render/DrawDevice.cpp b/core/render/DrawDevice.cpp
+--- a/core/render/DrawDevice.cpp
++++ b/core/render/DrawDevice.cpp
+@@ -19,6 +19,8 @@
+ #include "TVPDebug.h"
+ #include "TVPSystem.h"
+ #include "TVPSettings.h"
++#include "PlatformAutoTest.h"
++#include "VRHost.h"
+ 
+ //---------------------------------------------------------------------------
+ // オプション
+@@ -556,6 +558,28 @@ void tTVPBasicDrawDevice::Show()
+     if (!backend)
+         return;
+     tjs_int w = tex->GetWidth(), h = tex->GetHeight();
++    // The SW window consumes the draw buffer synchronously. Keep the original
++    // compositor path for capture, borrowed textures and other backends.
++    auto* sprite = Window->pSprite;
++    if (!backend->IsHardware() && tex->IsCPUResident() && !krkrsdl3::TVPAutoTestActive() &&
++        sprite && !sprite->borrowedTexture && sprite->texture && w > 0 && h > 0)
++    {
++        if (sprite->width != w || sprite->height != h)
++            Window->SetSize(w, h);
++        // PublishVRRoles has already supplied the spatial output. Keep the
++        // normal window completion and size side effects, skip SDL staging only.
++        if (VRHeadless())
++            return;
++        if (sprite->texture && sprite->width == w && sprite->height == h && tex->GetPitch() >= w * 4)
++        {
++            if (auto* pixels = static_cast<uint8_t*>(tex->LockCPURead()))
++            {
++                krkrsdl3::TVPUpdateTexture(sprite, pixels, w, h, tex->GetPitch());
++                tex->UnlockCPU();
++                return;
++            }
++        }
++    }
+     if (!ScratchTexture || w != ScratchW || h != ScratchH)
+     {
+         if (ScratchTexture)

@@ -1,0 +1,44 @@
+// Synthetic 3D library import QA; no timers, transitions or scenario dependencies.
+// Strong references keep all three native children alive for the life of the window.
+class SpatialDepthProbeWindow extends Window {
+    var primary, bgLayer, charLayer, msgLayer;
+    var markerOn = false;
+    function imageLayer(name, type, x, y, w, h, storage) {
+        var l = new Layer(this, primary);
+        l.name = name;
+        l.type = type;
+        l.face = type == ltOpaque ? dfOpaque : dfAlpha;
+        l.hasImage = true;
+        l.loadImages(storage);
+        l.setSize(w,h);
+        l.setPos(x,y);
+        l.visible = true;
+        return l;
+    }
+    function SpatialDepthProbeWindow() {
+        super.Window();
+        caption = "Spatial Depth Probe";
+        primary = new Layer(this,null);
+        primary.name = "primary";
+        primary.type = ltOpaque;
+        primary.setSize(1280,720);
+        primary.imageWidth = 1280; primary.imageHeight = 720;
+        primary.fillRect(0,0,1280,720,0x182c45);
+        innerWidth = 1280; innerHeight = 720;
+        // In painter order: exactly the names and blend modes used by the VR classifier.
+        bgLayer = imageLayer("base",ltOpaque,0,0,1280,720,"background.png");
+        charLayer = imageLayer("charCenter",ltAlpha,460,80,360,620,"character.png");
+        msgLayer = imageLayer("message0",ltAlpha,80,540,1120,158,"message.png");
+        visible = true;
+        update();
+    }
+    function onMouseDown(x,y,button,shift) {
+        // The only mutation affects UI pixels, never the scene identity or order.
+        if(button == mbLeft && x >= 910 && x < 1169 && y >= 584 && y < 653) {
+            markerOn = !markerOn;
+            msgLayer.fillRect(1050,62,26,34,markerOn ? 0xff49d9ad : 0xfff6ba4b);
+            update();
+        }
+    }
+}
+var spatialDepthProbe = new SpatialDepthProbeWindow();

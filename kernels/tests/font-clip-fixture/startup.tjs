@@ -1,0 +1,74 @@
+﻿// Synthetic dialogue glyphs, not content from a game. Run with DroidSansFallback.ttf
+// staged as default.ttf and public SourceHanSansJP-Regular.otf in sourcefiles/.
+class FontClipProbeWindow extends Window {
+    var primary, ui, nameBox, bodyBox;
+    function FontClipProbeWindow() {
+        super.Window();
+        primary = new Layer(this, null);
+        primary.name = "primary"; primary.type = ltOpaque;
+        primary.setSize(1280,720); primary.imageWidth=1280; primary.imageHeight=720;
+        primary.fillRect(0,0,1280,720,0x203040);
+        innerWidth=1280; innerHeight=720;
+        ui = new Layer(this,primary);
+        ui.name = "message0"; ui.type=ltAlpha; ui.face=dfAlpha;
+        ui.hasImage=true; ui.imageWidth=1280; ui.imageHeight=720; ui.setSize(1280,720);
+        ui.fillRect(0,0,1280,720,0);
+        Plugins.link("addFont.dll");
+        if (System.addFont(System.exePath + "sourcefiles/SourceHanSansJP-Regular.otf") < 1)
+            throw "Could not register the test font";
+        var texts = ["声音志早。gy", "/jgpW",
+                     "高维亮睛", "声音志早。gy",
+                     "qjW起来啊"];
+        for (var i=0; i<5; ++i) {
+            ui.font.face = i == 3 ? "源ノ角ゴシック JP Regular" :
+                (i == 4 ? "Droid Sans Fallback" : "  Source Han Sans JP Regular  ");
+            ui.font.height = (i == 3 ? 24 : 24+i*2);
+            ui.font.bold = i==1;
+            ui.font.italic = i==1;
+            var text = texts[i];
+            var r = ui.font.getGlyphDrawRect(text);
+            var y = 30 + 120*i;
+            // The first copy is unconstrained, the second is clipped to the
+            // rectangle reported by the engine, the third is an intentional
+            // partial clip. The native test verifies every pixel, not just
+            // a visible fringe at the bottom.
+            ui.drawText(80,y,text,0xffffff,255,true);
+            ui.setClip(480+r.left,y+r.top,r.right-r.left,r.bottom-r.top);
+            ui.drawText(480,y,text,0xffffff,255,true);
+            ui.setClip();
+            ui.setClip(880+10,y+5,350,22);
+            ui.drawText(880,y,text,0xffffff,255,true);
+            ui.setClip();
+        }
+        // A missing Windows typeface is substituted with the default. Use
+        // the same nominal 39px text size, top coordinates, line sizes and
+        // shadow offsets as the reported name/line backing-image issue.
+        // The reference uses the full bitmap. The boxes are REAL native
+        // 53px/68px-high backing images, not widened drawing clips.
+        ui.font.face = "Missing Dialogue QA Face";
+        ui.font.height = 39;
+        ui.font.bold = false; ui.font.italic = false;
+        var nameText = "【字形】";
+        var lineText = "「下沿。嗯」";
+        ui.drawText(20,607,nameText,0xffffff,255,true,255,0x111111,1,2,2);
+        ui.drawText(660,621,lineText,0xffffff,255,true,255,0x111111,1,2,2);
+        nameBox = new Layer(this,primary);
+        nameBox.name="messageNameBox"; nameBox.type=ltAlpha; nameBox.face=dfAlpha;
+        nameBox.hasImage=true; nameBox.imageWidth=320; nameBox.imageHeight=53;
+        nameBox.setSize(320,53); nameBox.setPos(320,600);
+        nameBox.fillRect(0,0,320,53,0);
+        nameBox.font.face=ui.font.face; nameBox.font.height=ui.font.height;
+        nameBox.drawText(20,7,nameText,0xffffff,255,true,255,0x111111,1,2,2);
+        nameBox.visible=true;
+        bodyBox = new Layer(this,primary);
+        bodyBox.name="messageBodyBox"; bodyBox.type=ltAlpha; bodyBox.face=dfAlpha;
+        bodyBox.hasImage=true; bodyBox.imageWidth=320; bodyBox.imageHeight=68;
+        bodyBox.setSize(320,68); bodyBox.setPos(960,600);
+        bodyBox.fillRect(0,0,320,68,0);
+        bodyBox.font.face=ui.font.face; bodyBox.font.height=ui.font.height;
+        bodyBox.drawText(20,21,lineText,0xffffff,255,true,255,0x111111,1,2,2);
+        bodyBox.visible=true;
+        ui.visible=true; visible=true; update();
+    }
+}
+var fontClipProbe = new FontClipProbeWindow();

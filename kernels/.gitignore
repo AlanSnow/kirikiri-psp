@@ -1,0 +1,6 @@
+# Created by the native build scripts.
+/krkrsdl3_build/
+/vcpkg/
+/smoke*.json
+/*-junit*.xml
+/*.wasm

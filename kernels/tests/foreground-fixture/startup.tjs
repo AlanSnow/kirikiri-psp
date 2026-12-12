@@ -1,0 +1,79 @@
+// Synthetic QA shapes, never packaged as gameplay art.
+// On each reopen, compact before creating any new native Layer objects. This
+// catches a stale callback left by the previous session's force-deleted heap.
+System.doCompact(100);
+class ForegroundProbeWindow extends Window {
+    var primary, wrapper, group, overlay;
+    // Native Layer::Children is a non-owning tree. Keep every TJS object
+    // alive for the lifetime of this window, including temporary layers.
+    var layers;
+    function layer(parent, name, type, x, y, w, h, color) {
+        var l = new Layer(this, parent);
+        l.name = name;
+        l.type = type;
+        l.face = type == ltOpaque ? dfOpaque : dfAlpha;
+        l.hasImage = true;
+        l.imageWidth = w; l.imageHeight = h;
+        l.setSize(w,h);
+        l.setPos(x,y);
+        // dfOpaque interprets a nonzero high byte as a system-color ID;
+        // dfAlpha instead takes an explicit AARRGGBB value.
+        l.fillRect(0,0,w,h,type == ltOpaque ? color & 0xffffff : color);
+        l.visible = true;
+        layers.add(l);
+        return l;
+    }
+    function binder(parent, name, x, y, w, h) {
+        var l = new Layer(this,parent);
+        l.name = name; l.type = ltBinder;
+        l.setSize(w,h); l.setPos(x,y);
+        l.hasImage = false;
+        l.visible = true;
+        layers.add(l);
+        return l;
+    }
+    function ForegroundProbeWindow() {
+        super.Window();
+        layers = [];
+        caption = "Foreground capture regression";
+        primary = new Layer(this,null);
+        primary.name = "primary"; primary.type = ltOpaque;
+        primary.setSize(1280,720);
+        primary.imageWidth = 1280; primary.imageHeight = 720;
+        primary.fillRect(0,0,1280,720,0x102030);
+        innerWidth = 1280; innerHeight = 720;
+        wrapper = binder(primary,"fore",0,0,1280,720);
+        layer(wrapper,"base",ltOpaque,0,0,1280,720,0xff203040);
+        group = binder(wrapper,"charGroup",0,0,1280,720);
+        // Toggle caching to register dynamic compact hooks without changing
+        // the separated-frame pixel contract. The live layers are deliberately
+        // retained until native shutdown (no explicit script Invalidate).
+        primary.cached = true; primary.cached = false;
+        group.cached = true; group.cached = false;
+        System.doCompact(100);
+        layer(group,"charLeft",ltAlpha,-30,100,80,90,0xffff0000);
+        layer(group,"charTop",ltAlpha,300,-25,80,80,0xff00ff00);
+        layer(group,"charRight",ltAlpha,1240,200,90,90,0xff0000ff);
+        layer(group,"charBottom",ltAlpha,800,650,100,110,0xffffff00);
+        // The backing image extends below a stage-clamped display Rect.
+        var cropped = layer(group,"charSourceCrop",ltAlpha,1000,660,70,100,0xffe0a020);
+        cropped.setSize(70,60);
+        // An internal authored crop must NOT be widened.
+        var internalCrop = layer(group,"charInternalCrop",ltAlpha,500,120,60,80,0xffa06020);
+        internalCrop.setSize(60,40);
+        var clipped = binder(group,"charClipGroup",0,400,100,80);
+        layer(clipped,"charClipped",ltAlpha,-20,10,80,40,0xffffffff);
+        layer(group,"charCenter",ltAlpha,480,260,140,160,0xffa02070);
+        layer(wrapper,"message0",ltAlpha,490,300,120,60,0xffe0e0e0);
+        // Declared last, but deliberately classified BG. Its opaque pixels
+        // overlap the character and message and must remain on top.
+        overlay = layer(wrapper,"bg_overlay",ltOpaque,500,310,60,40,0xff38a060);
+        overlay.visible = false;
+        visible = true;
+        update();
+    }
+    function onMouseDown(x,y,button,shift) {
+        if(button == mbLeft) { overlay.visible = !overlay.visible; update(); }
+    }
+}
+var foregroundProbe = new ForegroundProbeWindow();

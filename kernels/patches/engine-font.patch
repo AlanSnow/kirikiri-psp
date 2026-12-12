@@ -1,0 +1,431 @@
+diff --git a/core/media/font/FreeTypeFontRasterizer.cpp b/core/media/font/FreeTypeFontRasterizer.cpp
+index 9ca7708..5cfb1c2 100644
+--- a/core/media/font/FreeTypeFontRasterizer.cpp
++++ b/core/media/font/FreeTypeFontRasterizer.cpp
+@@ -91,7 +91,7 @@ void FreeTypeFontRasterizer::ApplyFont(class tTVPNativeBaseBitmap* bmp, bool for
+ void FreeTypeFontRasterizer::ApplyFont(const tTVPFont& font)
+ {
+     CurrentFont = font;
+-    ttstr stdname = TVPGetBeingFont(font.Face);
++    ttstr stdname = TVPGetBeingFont(font.Face, SubstitutedFace);
+     // TVP_FACE_OPTIONS_NO_ANTIALIASING
+     // TVP_FACE_OPTIONS_NO_HINTING
+     // TVP_FACE_OPTIONS_FORCE_AUTO_HINTING
+@@ -152,7 +152,7 @@ void FreeTypeFontRasterizer::GetTextExtent(tjs_wchar ch, tjs_int& w, tjs_int& h)
+ tjs_int FreeTypeFontRasterizer::GetAscentHeight()
+ {
+     if (Face)
+-        return Face->GetAscent();
++        return SubstitutedFace ? Face->GetSubstituteAscent() : Face->GetAscent();
+     return 0;
+ }
+ static bool isUnicodeSpace(char16_t ch)
+@@ -184,6 +184,7 @@ tTVPCharacterData* FreeTypeFontRasterizer::GetBitmap(const tTVPFontAndCharacterD
+         Face->SetOption(TVP_FACE_OPTIONS_NO_HINTING);
+         // Face->ClearOption( TVP_FACE_OPTIONS_FORCE_AUTO_HINTING );
+     }
++    tFreeTypeFace* drawnFace = Face;
+     tTVPCharacterData* data = Face->GetGlyphFromCharcode(font.Character);
+     if (!data && !isUnicodeSpace(font.Character))
+     {
+@@ -191,6 +192,8 @@ tTVPCharacterData* FreeTypeFontRasterizer::GetBitmap(const tTVPFontAndCharacterD
+         if (FaceFallback)
+         {
+             data = FaceFallback->GetGlyphFromCharcode(font.Character);
++            if (data)
++                drawnFace = FaceFallback;
+         }
+     }
+     if (data == NULL)
+@@ -230,6 +233,12 @@ tTVPCharacterData* FreeTypeFontRasterizer::GetBitmap(const tTVPFontAndCharacterD
+     data->Blured = font.Blured;
+     data->BlurWidth = font.BlurWidth;
+     data->BlurLevel = font.BlurLevel;
++    // Draw y is relative to the nominal font cell top. When the requested
++    // face is unavailable, a substitute with an oversized platform ascent
++    // must not shift text below an author's fixed line backing image. Move
++    // the complete glyph (including shadow placement), not the clip rect.
++    if (SubstitutedFace)
++        data->OriginY += GetAscentHeight() - drawnFace->GetAscent();
+     data->OriginX += aofsx; // for vertical text
+                             //	data->OriginY += aofsy;
+ 
+@@ -241,37 +250,33 @@ tTVPCharacterData* FreeTypeFontRasterizer::GetBitmap(const tTVPFontAndCharacterD
+ //---------------------------------------------------------------------------
+ void FreeTypeFontRasterizer::GetGlyphDrawRect(std::vector<tjs_wchar> text, tTVPRect& area)
+ {
+-    // アンチエイリアスとヒンティングは有効にする
+-    Face->ClearOption(TVP_FACE_OPTIONS_NO_ANTIALIASING);
+-    Face->ClearOption(TVP_FACE_OPTIONS_NO_HINTING);
++    // Use the same rasterized (and fallback) glyph as DrawText, not rounded
++    // outline metrics: synthetic bold/italic can extend beyond those metrics.
++    tTVPFontAndCharacterData request{};
++    request.Font = CurrentFont;
++    request.Font.Angle = 0; // Preserve the API's unrotated measure convention.
++    request.Antialiased = true;
++    request.Hinting = true;
+ 
+-    area.left = area.top = area.right = area.bottom = 0;
++    area = tTVPRect(0, 0, 0, 0);
+     tjs_int offsetx = 0;
+-    tjs_int offsety = 0;
+-    tjs_uint len = text.size();
+-    for (tjs_uint i = 0; i < len; i++)
++    bool haveInk = false;
++    for (const auto ch : text)
+     {
+-        tjs_wchar ch = text[i];
+-        tjs_int ax, ay;
+-        tTVPRect rt(0, 0, 0, 0);
+-        bool result = Face->GetGlyphRectFromCharcode(rt, ch, ax, ay);
+-        if (result == false)
+-            result = Face->GetGlyphRectFromCharcode(rt, Face->GetDefaultChar(), ax, ay);
+-        if (result == false)
+-            result = Face->GetGlyphRectFromCharcode(rt, Face->GetFirstChar(), ax, ay);
+-        if (result)
++        request.Character = ch;
++        tTVPCharacterData* data = GetBitmap(request, 0, 0);
++        if (data->BlackBoxX && data->BlackBoxY)
+         {
+-            rt.add_offsets(offsetx, offsety);
+-            if (i != 0)
+-            {
+-                area.do_union(rt);
+-            }
++            const tjs_int left = offsetx + data->OriginX;
++            const tjs_int top = data->OriginY;
++            const tTVPRect rect(left, top, left + data->BlackBoxX, top + data->BlackBoxY);
++            if (haveInk)
++                area.do_union(rect);
+             else
+-            {
+-                area = rt;
+-            }
++                area = rect;
++            haveInk = true;
+         }
+-        offsetx += ax;
+-        offsety = 0;
++        offsetx += data->Metrics.CellIncX;
++        data->Release();
+     }
+ }
+diff --git a/core/media/font/FreeTypeFontRasterizer.h b/core/media/font/FreeTypeFontRasterizer.h
+index 256a2ba..a2f541f 100644
+--- a/core/media/font/FreeTypeFontRasterizer.h
++++ b/core/media/font/FreeTypeFontRasterizer.h
+@@ -17,6 +17,7 @@ class FreeTypeFontRasterizer : public FontRasterizer
+     class tFreeTypeFace* FaceFallback = nullptr;
+     class tTVPNativeBaseBitmap* LastBitmap;
+     tTVPFont CurrentFont;
++    bool SubstitutedFace = false;
+     void ApplyFallbackFace();
+ 
+ public:
+diff --git a/core/media/font/FreeTypeImp.cpp b/core/media/font/FreeTypeImp.cpp
+index 84832ae..f2ca652 100644
+--- a/core/media/font/FreeTypeImp.cpp
++++ b/core/media/font/FreeTypeImp.cpp
+@@ -23,6 +23,7 @@
+ #pragma warning(disable : 4819)
+ #endif
+ #include <ft2build.h>
++#include FT_TRUETYPE_TABLES_H
+ #include FT_TRUETYPE_UNPATENTED_H
+ #include FT_SYNTHESIS_H
+ #include FT_BITMAP_H
+@@ -414,6 +415,21 @@ void tFreeTypeFace::GetFaceNameList(std::vector<ttstr>& dest)
+ }
+ //---------------------------------------------------------------------------
+ 
++//---------------------------------------------------------------------------
++// A font substitute has no original GDI metrics available. The OS/2 typo
++// baseline gives a stable em-relative placement rather than using hhea/Win
++// ascenders enlarged for line spacing. Keep explicitly selected font metrics
++// unchanged, and use the historical ascent for faces without usable OS/2 data.
++tjs_int tFreeTypeFace::GetSubstituteAscent() const
++{
++    const auto* os2 = static_cast<const TT_OS2*>(FT_Get_Sfnt_Table(FTFace, FT_SFNT_OS2));
++    if (!os2 || os2->version == 0xffff || !FTFace->units_per_EM ||
++        os2->sTypoAscender <= 0 || os2->sTypoDescender > 0 ||
++        os2->sTypoAscender > FTFace->units_per_EM)
++        return GetAscent();
++    return int(os2->sTypoAscender) * FTFace->size->metrics.y_ppem / FTFace->units_per_EM;
++}
++
+ //---------------------------------------------------------------------------
+ /**
+  * フォントの高さを設定する
+diff --git a/core/media/font/FreeTypeImp.h b/core/media/font/FreeTypeImp.h
+index ae1fae0..510d6e8 100644
+--- a/core/media/font/FreeTypeImp.h
++++ b/core/media/font/FreeTypeImp.h
+@@ -88,6 +88,9 @@ public:
+         tjs_int upe = FTFace->units_per_EM;
+         return FTFace->ascender * ppem / upe;
+     }
++    // For a missing requested face, use the substitute font's design-space
++    // baseline rather than its taller platform line-box ascent.
++    tjs_int GetSubstituteAscent() const;
+     void GetUnderline(tjs_int& pos, tjs_int& thickness) const
+     {
+         tjs_int ppem = FTFace->size->metrics.y_ppem;
+diff --git a/core/media/font/TVPFont.cpp b/core/media/font/TVPFont.cpp
+index f48d9c7..6b282da 100644
+--- a/core/media/font/TVPFont.cpp
++++ b/core/media/font/TVPFont.cpp
+@@ -68,7 +68,6 @@ static int TVPInternalEnumFonts(
+         if (FT_IS_SCALABLE(fontface))
+         {
+             FT_UInt namecount = FT_Get_Sfnt_Name_Count(fontface);
+-            int addCount = 0;
+             for (FT_UInt i = 0; i < namecount; ++i)
+             {
+                 FT_SfntName name;
+@@ -76,7 +75,8 @@ static int TVPInternalEnumFonts(
+                 {
+                     continue;
+                 }
+-                if (name.name_id != TT_NAME_ID_FONT_FAMILY)
++                if (name.name_id != TT_NAME_ID_FONT_FAMILY &&
++                    name.name_id != TT_NAME_ID_FULL_NAME)
+                 {
+                     continue;
+                 }
+@@ -84,44 +84,30 @@ static int TVPInternalEnumFonts(
+                 {
+                     continue;
+                 }
+-                switch (name.language_id)
+-                { // for CJK names
+-                    case TT_MS_LANGID_JAPANESE_JAPAN:
+-                    case TT_MS_LANGID_CHINESE_GENERAL:
+-                    case TT_MS_LANGID_CHINESE_TAIWAN:
+-                    case TT_MS_LANGID_CHINESE_PRC:
+-                    case TT_MS_LANGID_CHINESE_HONG_KONG:
+-                    case TT_MS_LANGID_CHINESE_SINGAPORE:
+-                    case TT_MS_LANGID_KOREAN_EXTENDED_WANSUNG_KOREA:
+-                    case TT_MS_LANGID_KOREAN_JOHAB_KOREA:
+-                        break;
+-                    default:
+-                        continue;
+-                }
+-                ttstr fontname;
+-                if (name.encoding_id == TT_MS_ID_UNICODE_CS)
+-                {
+-                    std::vector<tjs_char> tmp;
+-                    int namelen = name.string_len / 2;
+-                    tmp.resize(namelen + 1);
+-                    for (int j = 0; j < namelen; ++j)
+-                    {
+-                        tmp[j] = (name.string[j * 2] << 8) | (name.string[j * 2 + 1]);
+-                    }
+-                    fontname = &tmp.front();
+-                }
+-                else
+-                {
++                // Microsoft name records are UTF-16BE, whereas ttstr stores UTF-8.
++                // Register both family and full face names, including localized
++                // records used by Windows-authored game font selectors.
++                if ((name.encoding_id != TT_MS_ID_UNICODE_CS &&
++                     name.encoding_id != TT_MS_ID_UCS_4) || !name.string_len ||
++                    name.string_len % 2 != 0)
+                     continue;
+-                }
++                const size_t len = name.string_len / 2;
++                std::vector<tjs_wchar> wide(len + 1, 0);
++                for (size_t j = 0; j < len; ++j)
++                    wide[j] = (name.string[j * 2] << 8) | name.string[j * 2 + 1];
++                const auto bytes = TVPWideCharToUtf8String(wide.data(), nullptr, len);
++                if (bytes <= 0)
++                    continue;
++                std::string utf8(bytes, '\0');
++                TVPWideCharToUtf8String(wide.data(), utf8.data(), len);
++                ttstr fontname(utf8);
+                 TVPFontNamePathInfo info;
+                 info.Path = FontPath;
+                 info.Index = i;
+                 info.Getter = getter;
+                 TVPFontNames.Add(fontname, info);
+-                addCount = 1;
+             }
+-            /*if (!addCount)*/ {
++            if (fontface->family_name && *fontface->family_name) {
+                 ttstr fontname((tjs_char*)fontface->family_name);
+                 TVPFontNamePathInfo info;
+                 info.Path = FontPath;
+@@ -140,8 +126,7 @@ static int TVPInternalEnumFonts(
+ //---------------------------------------------------------------------------
+ void TVPGetAllFontList(std::vector<ttstr>& list)
+ {
+-    auto itend = TVPFontNames.GetLast();
+-    for (auto it = TVPFontNames.GetFirst(); it != itend; ++it)
++    for (auto it = TVPFontNames.GetFirst(); !it.IsNull(); ++it)
+     {
+         list.push_back(it.GetKey());
+     }
+@@ -298,11 +283,19 @@ bool TVPFontExists(const ttstr& name)
+ }
+ 
+ ttstr TVPGetBeingFont(ttstr fonts)
++{
++    bool substituted;
++    return TVPGetBeingFont(fonts, substituted);
++}
++
++ttstr TVPGetBeingFont(ttstr fonts, bool& substituted)
+ {
+     // retrieve being font in the system.
+     // font candidates are given by "fonts", separated by comma.
+ 
+     bool vfont;
++    bool requestedFace = false;
++    substituted = false;
+ 
+     if (fonts.c_str()[0] == TJS_N('@'))
+     { // for vertical writing
+@@ -333,11 +326,13 @@ ttstr TVPGetBeingFont(ttstr fonts)
+                 fonts = TJS_N("");
+             }
+ 
+-            // no existing check if previously specified font candidate is empty
+-            // eg. ",Fontname"
+-
+-            if (fontname != TJS_N("") && (prev_empty_name || TVPFontExists(fontname)))
++            // An empty candidate permits a non-installed name (",Fontname").
++            // The stream loader still falls back if that face does not exist.
++            const bool exists = !fontname.IsEmpty() && TVPFontExists(fontname);
++            requestedFace |= !fontname.IsEmpty();
++            if (!fontname.IsEmpty() && (prev_empty_name || exists))
+             {
++                substituted = !exists;
+                 if (vfont && fontname.c_str()[0] != TJS_N('@'))
+                 {
+                     return TJS_N("@") + fontname;
+@@ -352,6 +347,7 @@ ttstr TVPGetBeingFont(ttstr fonts)
+         }
+     }
+ 
++    substituted = requestedFace;
+     if (vfont)
+     {
+         return ttstr(TJS_N("@")) + TVPGetDefaultFontName();
+diff --git a/core/media/font/TVPFont.h b/core/media/font/TVPFont.h
+index 40a70bc..efe3967 100644
+--- a/core/media/font/TVPFont.h
++++ b/core/media/font/TVPFont.h
+@@ -29,5 +29,6 @@ extern tTJSHashTable<ttstr, TVPFontNamePathInfo, tTVPttstrHash> TVPFontNames;
+ 
+ bool TVPFontExists(const ttstr& name);
+ ttstr TVPGetBeingFont(ttstr fonts);
++ttstr TVPGetBeingFont(ttstr fonts, bool& substituted);
+ void TVPCreateDefaultFont();
+ const tTVPFont& TVPGetDefaultFont();
+diff --git a/core/render/LayerBitmap.cpp b/core/render/LayerBitmap.cpp
+index cfdc393..409051a 100644
+--- a/core/render/LayerBitmap.cpp
++++ b/core/render/LayerBitmap.cpp
+@@ -2459,7 +2459,7 @@ bool tTVPNativeBaseBitmap::InternalBlendText(tTVPCharacterData* data,
+     // tjs_uint8 *sl = (tjs_uint8*)GetScanLineForWrite(drect.top);
+     tjs_int h = drect.bottom - drect.top;
+     tjs_int w = drect.right - drect.left;
+-    tjs_uint8* bp = data->GetData() + pitch * srect.top;
++    tjs_uint8* bp = data->GetData() + pitch * srect.top + srect.left;
+ 
+     iTVPRenderMethod* method = nullptr;
+     int opa_id, clr_id;
+diff --git a/core/utils/StringUtil.h b/core/utils/StringUtil.h
+index e28aec7..5409aed 100644
+--- a/core/utils/StringUtil.h
++++ b/core/utils/StringUtil.h
+@@ -1,82 +1,23 @@
+-
+ #ifndef __STRING_UTILITY_H__
+ #define __STRING_UTILITY_H__
+ 
+ #include <string>
+-#include <algorithm>
+-
+-static int ttstr_find_first_not_of(const ttstr& str, const ttstr& r)
+-{
+-    const tjs_char* const pend = str.c_str() + str.length();
+-    for (const tjs_char* p = str.c_str(); p < pend; ++p)
+-    {
+-        if (r.IndexOf(*p) != -1)
+-        {
+-            return p - str.c_str();
+-        }
+-    }
+-    return -1;
+-}
+-
+-static int ttstr_find_last_not_of(const ttstr& str, const ttstr& r)
+-{
+-    const tjs_char* pbegin = str.c_str();
+-    for (const tjs_char* p = str.c_str() + str.length();; --p)
+-    {
+-        if (r.IndexOf(*p) != -1)
+-            return (p - str.c_str()); // found a match
+-        else if (p == pbegin)
+-            break; // at beginning, no more chance for match
+-    }
+-    return -1;
+-}
+ 
+ inline std::string Trim(const std::string& val)
+ {
+     static const char* TRIM_STR = " \01\02\03\04\05\06\a\b\t\n\v\f\r\x0E\x0F\x7F\x10\x11\x12\x13"
+                                   "\x14\x15\x16\x17\x18\x19\x1A\x1B\x1C\x1D\x1E\x1F";
+-    std::string::size_type pos = val.find_first_not_of(TRIM_STR);
+-    std::string::size_type lastpos = val.find_last_not_of(TRIM_STR);
+-    if (pos == lastpos)
+-    {
+-        if (pos == std::string::npos)
+-        {
+-            return val;
+-        }
+-        else
+-        {
+-            return val.substr(pos, 1);
+-        }
+-    }
+-    else
+-    {
+-        std::string::size_type len = lastpos - pos + 1;
+-        return val.substr(pos, len);
+-    }
++    const auto first = val.find_first_not_of(TRIM_STR);
++    if (first == std::string::npos)
++        return {};
++    return val.substr(first, val.find_last_not_of(TRIM_STR) - first + 1);
+ }
++
+ inline ttstr Trim(const ttstr& val)
+ {
+-    static const tjs_char* TRIM_STR =
+-        TJS_N(" \01\02\03\04\05\06\a\b\t\n\v\f\r\x0E\x0F\x7F\x10\x11\x12\x13\x14\x15\x16\x17\x18"
+-              "\x19\x1A\x1B\x1C\x1D\x1E\x1F");
+-    int pos = ttstr_find_first_not_of(val, TRIM_STR);
+-    int lastpos = ttstr_find_last_not_of(val, TRIM_STR);
+-    if (pos == lastpos)
+-    {
+-        if (pos == std::wstring::npos)
+-        {
+-            return val;
+-        }
+-        else
+-        {
+-            return val.SubString(pos, 1);
+-        }
+-    }
+-    else
+-    {
+-        std::wstring::size_type len = lastpos - pos + 1;
+-        return val.SubString(pos, len);
+-    }
++    // TJS strings store UTF-8. Trim just the surrounding ASCII whitespace;
++    // whitespace inside an installed font family name is significant.
++    return ttstr(Trim(val.AsStdString()));
+ }
+ 
+ #endif // __STRING_UTILITY_H__

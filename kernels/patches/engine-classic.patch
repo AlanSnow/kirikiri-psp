@@ -1,0 +1,241 @@
+--- a/tjs2/tjs.h
++++ b/tjs2/tjs.h
+@@ -298,6 +298,7 @@
+         {
+             freeStack[i] = i;
+         }
++        size = initialCapacity;
+         head = initialCapacity;
+         freeStackSize = initialCapacity;
+     }
+@@ -340,13 +341,15 @@
+         }
+ 
+         // 重置空闲栈
+-        size_t stackSize = freeStackSize.load(std::memory_order_acquire);
++        size_t stackSize = slots.size();
++        if(freeStack.size()<stackSize) freeStack.resize(stackSize);
++        freeStackSize.store(freeStack.size(),std::memory_order_release);
+         for (size_t i = 0; i < stackSize; ++i)
+         {
+             freeStack[i] = i;
+         }
+         head.store(stackSize, std::memory_order_release);
+-        size.store(0, std::memory_order_release);
++        size.store(slots.size(), std::memory_order_release);
+     }
+ 
+     template<typename Func>
+--- a/environ/android/android_core.cpp
++++ b/environ/android/android_core.cpp
+@@ -13,13 +13,14 @@
+ 
+ //---------------------------------------------------------------------------
+ static AAssetManager* mgr = NULL;
+-extern "C" JNIEXPORT void JNICALL Java_org_tvp_krkrsdl3_KRKRActivity_setNativeAssetManager(
++extern "C" JNIEXPORT void JNICALL Java_com_galgame_portalvr_platform_ClassicPlayerActivity_setNativeAssetManager(
+     JNIEnv* env, jobject instance, jobject assetManager)
+ {
+     mgr = AAssetManager_fromJava(env, assetManager);
+ }
+ tTVPMemoryStream* GetResourceStream(const ttstr& filename)
+ {
++    if (!mgr) return nullptr;
+     AAsset* assetFile = AAssetManager_open(mgr, filename.AsStdString().c_str(), AASSET_MODE_BUFFER);
+     if (assetFile)
+     {
+--- a/environ/sdl3/sdl3_app.cpp
++++ b/environ/sdl3/sdl3_app.cpp
+@@ -56,6 +56,9 @@
+     SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_WIDTH_NUMBER, TVPSettings.window_width);
+     SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER, TVPSettings.window_height);
+     Uint64 flags = SDL_WINDOW_RESIZABLE;
++#if defined(_KRKRSDL3_ANDROID)
++    flags |= SDL_WINDOW_FULLSCREEN;
++#endif
+     // -offscreen：窗口自始至终不显示，只保留渲染目标（测试宿主离屏跑）
+     if (krkrsdl3::TVPAutoTestOffscreen())
+         flags |= SDL_WINDOW_HIDDEN;
+@@ -218,6 +221,13 @@
+     if (krkrsdl3::TVPAutoTestSilent())
+         SDL_SetHint(SDL_HINT_AUDIO_DRIVER, "dummy");
+ 
++#if defined(_KRKRSDL3_ANDROID)
++    // Use the stock KRKR finger gesture logic and real SDL mouse events, never both for one touch.
++    SDL_SetLogPriority(SDL_LOG_CATEGORY_APPLICATION, SDL_LOG_PRIORITY_WARN);
++    SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
++    SDL_SetHint(SDL_HINT_MOUSE_TOUCH_EVENTS, "0");
++    SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
++#endif
+     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO))
+     { // for format converter
+         SDL_Log("Fail to initialize SDL.");
+@@ -676,6 +686,11 @@
+         // 退出
+         case SDL_EVENT_QUIT:
+         {
++#if defined(_KRKRSDL3_ANDROID)
++            // The Activity is being destroyed. Do not open script close-query dialogs
++            // against a dead window; SDL_AppQuit runs normal engine teardown.
++            return SDL_APP_SUCCESS;
++#endif
+             TVPWindow* tmpwind = TVPGetActiveWindow();
+             if (tmpwind)
+                 tmpwind->Close();
+@@ -719,10 +734,13 @@
+             krkrsdl3::KRKR_Trig_TextInput(data);
+             break;
+         }
+-#if defined(_KRKRSDL3_WINDOWS) || defined(_KRKRSDL3_LINUX) || defined(_KRKRSDL3_EMSCRIPTEN)  || defined(_KRKRSDL3_MACOS)
++#if defined(_KRKRSDL3_WINDOWS) || defined(_KRKRSDL3_LINUX) || defined(_KRKRSDL3_EMSCRIPTEN)  || defined(_KRKRSDL3_MACOS) || defined(_KRKRSDL3_ANDROID)
+         // 鼠标事件
+         case SDL_EVENT_MOUSE_BUTTON_DOWN:
+         {
++#if defined(_KRKRSDL3_ANDROID)
++            if (event->button.which == SDL_TOUCH_MOUSEID) break;
++#endif
+             tTVPMouseButton tmp = mbX1;
+             switch (event->button.button)
+             {
+@@ -747,6 +765,9 @@
+         }
+         case SDL_EVENT_MOUSE_BUTTON_UP:
+         {
++#if defined(_KRKRSDL3_ANDROID)
++            if (event->button.which == SDL_TOUCH_MOUSEID) break;
++#endif
+             tTVPMouseButton tmp = mbX1;
+             switch (event->button.button)
+             {
+@@ -771,13 +792,22 @@
+         }
+         case SDL_EVENT_MOUSE_MOTION:
+         {
++#if defined(_KRKRSDL3_ANDROID)
++            if (event->motion.which == SDL_TOUCH_MOUSEID) break;
++#endif
+             krkrsdl3::KRKR_Trig_MouseMove(event->motion.x, event->motion.y);
+             break;
+         }
+         case SDL_EVENT_MOUSE_WHEEL:
+         {
+-            krkrsdl3::KRKR_Trig_MouseScroll(event->wheel.x, event->wheel.y, event->wheel.x,
+-                                                event->wheel.y);
++#if defined(_KRKRSDL3_ANDROID)
++            if (event->wheel.which == SDL_TOUCH_MOUSEID) break;
++#endif
++            const int direction = event->wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -1 : 1;
++            const int ticks = event->wheel.integer_y * direction;
++            for (int i = 0; i < std::abs(ticks); ++i)
++                krkrsdl3::KRKR_Trig_MouseScroll(0, ticks > 0 ? 1 : -1,
++                                               event->wheel.mouse_x, event->wheel.mouse_y);
+             break;
+         }
+ #endif
+diff --git a/core/render/DrawDevice.cpp b/core/render/DrawDevice.cpp
+index 44ea4c2..c2e9660 100644
+--- a/core/render/DrawDevice.cpp
++++ b/core/render/DrawDevice.cpp
+@@ -19,6 +19,7 @@
+ #include "TVPDebug.h"
+ #include "TVPSystem.h"
+ #include "TVPSettings.h"
++#include "PlatformAutoTest.h"
+ 
+ //---------------------------------------------------------------------------
+ // オプション
+@@ -556,6 +557,24 @@ void tTVPBasicDrawDevice::Show()
+     if (!backend)
+         return;
+     tjs_int w = tex->GetWidth(), h = tex->GetHeight();
++    // The SW window consumes the draw buffer synchronously. Keep the original
++    // compositor path for capture, borrowed textures and other backends.
++    auto* sprite = Window->pSprite;
++    if (!backend->IsHardware() && tex->IsCPUResident() && !krkrsdl3::TVPAutoTestActive() &&
++        sprite && !sprite->borrowedTexture && sprite->texture && w > 0 && h > 0)
++    {
++        if (sprite->width != w || sprite->height != h)
++            Window->SetSize(w, h);
++        if (sprite->texture && sprite->width == w && sprite->height == h && tex->GetPitch() >= w * 4)
++        {
++            if (auto* pixels = static_cast<uint8_t*>(tex->LockCPURead()))
++            {
++                krkrsdl3::TVPUpdateTexture(sprite, pixels, w, h, tex->GetPitch());
++                tex->UnlockCPU();
++                return;
++            }
++        }
++    }
+     if (!ScratchTexture || w != ScratchW || h != ScratchH)
+     {
+         if (ScratchTexture)
+diff --git a/environ/android/android_video.cpp b/environ/android/android_video.cpp
+index 0807aee..eb6828a 100644
+--- a/environ/android/android_video.cpp
++++ b/environ/android/android_video.cpp
+@@ -18,6 +18,7 @@
+ #include <media/NdkMediaDataSource.h>
+ 
+ #include <thread>
++#include <memory>
+ #include <vector>
+ #include <atomic>
+ #include <chrono>
+@@ -149,7 +150,6 @@ class AndroidVideoPlayer : public OverlayVideoPlayer, public LayerVideoPlayer,
+     tTVPBaseTexture* bmp[2] = {};
+     long bmpSize = 0;
+ 
+-    std::vector<uint8_t> rgbaScratch;
+ 
+ public:
+     AndroidVideoPlayer(TVPVideoEventCallback callback, void* ctx) : cb(callback), cbctx(ctx) {}
+@@ -512,8 +512,6 @@ public:
+                     else if (AMediaFormat_getFloat(fmt, AMEDIAFORMAT_KEY_FRAME_RATE, &fpsFloat) &&
+                              fpsFloat > 0.1f)
+                         vFrameRate = fpsFloat;
+-                    if (vWidth > 0 && vHeight > 0)
+-                        rgbaScratch.resize(vWidth * vHeight * 4);
+                 }
+             } else if (strncmp(mime, "audio/", 6) == 0 && audioTrackIdx < 0) {
+                 audioTrackIdx = i;
+@@ -569,8 +567,9 @@ public:
+     {
+         if (!extractor) return;
+         int vW = vWidth, vH = vHeight;
+-        std::vector<uint8_t> rgbaBuf;
+-        if (vW > 0 && vH > 0) rgbaBuf.resize(vW * vH * 4);
++        // Decode into an owned spare. Swap with the queue slot under the
++        // lock, so no full-frame copy or color conversion holds up playback.
++        std::unique_ptr<uint8_t[]> rgbaBuf;
+ 
+         AMediaCodecBufferInfo vInfo = {};
+         bool inputDone = false, outputDone = false;
+@@ -660,13 +659,16 @@ public:
+                                 }
+                                 if (stride <= 0) stride = vW;
+                                 if (sliceH <= 0) sliceH = vH;
+-                                YuvToRGBA(buf, stride, sliceH, cf, rgbaBuf.data(), vW, vH);
++                                if (!rgbaBuf) rgbaBuf.reset(new uint8_t[size_t(vW) * vH * 4]);
++                                YuvToRGBA(buf, stride, sliceH, cf, rgbaBuf.get(), vW, vH);
+ 
+                                 { tTJSCriticalSectionHolder lk(frameMtx);
+                                   if (frameCount >= MAX_FRAMES) { readIdx = (readIdx + 1) % MAX_FRAMES; frameCount--; }
+                                   VideoFrame& f = frames[writeIdx];
+-                                  if (!f.rgba) f.rgba = new uint8_t[vW * vH * 4];
+-                                  memcpy(f.rgba, rgbaBuf.data(), vW * vH * 4);
++                                  if (f.rgba && (f.w != vW || f.h != vH)) { delete[] f.rgba; f.rgba = nullptr; }
++                                  auto* spare = f.rgba;
++                                  f.rgba = rgbaBuf.release();
++                                  rgbaBuf.reset(spare);
+                                   f.w = vW; f.h = vH; f.pts = vInfo.presentationTimeUs;
+                                   writeIdx = (writeIdx + 1) % MAX_FRAMES; frameCount++; }
+                                 lastPtsUs = vInfo.presentationTimeUs;
+@@ -680,7 +682,7 @@ public:
+                     if (fmt) {
+                         AMediaFormat_getInt32(fmt, AMEDIAFORMAT_KEY_WIDTH, &vW);
+                         AMediaFormat_getInt32(fmt, AMEDIAFORMAT_KEY_HEIGHT, &vH);
+-                        rgbaBuf.resize(vW * vH * 4);
++                        rgbaBuf.reset();
+                         AMediaFormat_delete(fmt);
+                     }
+                 }

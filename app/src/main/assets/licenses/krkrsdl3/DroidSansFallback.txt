@@ -1,0 +1,4 @@
+﻿The font DroidSansFallback.ttf is copied unmodified from the pinned krkrsdl3_build Res directory.
+Font copyright metadata: Digitized data copyright Google Corporation (c) 2006.
+Ascender Corporation; designer Steve Matteson. Apache License, Version 2.0.
+See Apache-2.0.txt.

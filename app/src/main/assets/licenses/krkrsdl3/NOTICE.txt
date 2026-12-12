@@ -1,0 +1,17 @@
+﻿Classic player source / build provenance:
+
+krkrsdl3_build 0.0.7, commit 23be2f0b20810824744dbf3ec8f2f1859b52e33f
+https://github.com/krkrsdl3/krkrsdl3_build
+krkrsdl3 engine commit 78ed4992f43543bf19272117db7889d0bd2dc307
+https://github.com/krkrsdl3/krkrsdl3
+SDL 3.4.22 (zlib) and static native dependencies selected by the vcpkg baseline
+0e54c56a29db185d784a3afeb864b8ca822c1866:
+https://github.com/microsoft/vcpkg
+BPG decoder source: https://bellard.org/bpg/libbpg-0.9.8.tar.gz
+(LGPL decoder; see libbpg-README.txt, LGPL-2.1.txt and individual source headers).
+Only the decoder is linked, not the GPL encoder.
+
+The project repository contains kernels/build-android-classic.ps1 and
+kernels/patches/{build-system-classic,engine-classic}.patch to rebuild and
+relink the native player against the pinned source and dependency archives.
+Original notices are included in this directory.

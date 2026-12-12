@@ -1,0 +1,475 @@
+diff --git a/core/script/tjsNativeLayer.cpp b/core/script/tjsNativeLayer.cpp
+--- a/core/script/tjsNativeLayer.cpp
++++ b/core/script/tjsNativeLayer.cpp
+@@ -73,13 +73,13 @@
+ 
+     ~tTVPTempBitmapHolder()
+     {
++        if (TempCompactInit)
++            TVPRemoveCompactEventHook(this);
+         std::vector<tTVPBaseTexture*>::iterator i;
+         for (i = Temporaries.begin(); i != Temporaries.end(); i++)
+         {
+             delete (*i);
+         }
+-        if (TempCompactInit)
+-            TVPRemoveCompactEventHook(this);
+         if (Bitmap)
+             delete Bitmap;
+     }
+@@ -448,6 +448,12 @@
+ //---------------------------------------------------------------------------
+ tTJSNI_BaseLayer::~tTJSNI_BaseLayer()
+ {
++    // TJSClearObjectHeap force-deletes native instances without Invalidate().
++    // The compact and transition callbacks are non-owning, process-global hooks.
++    // Unregister before the instance (and its vtable) becomes invalid.
++    if (CompactEventHookInit)
++        TVPRemoveCompactEventHook(this);
++    TVPRemoveContinuousEventHook(&TransIdleCallback);
+     tTVPTempBitmapHolder::Release();
+ }
+ //---------------------------------------------------------------------------
+@@ -518,6 +524,13 @@
+ void tTJSNI_BaseLayer::Invalidate()
+ {
+     Shutdown = true;
++    // Invalidation may execute script or throw during transition/child cleanup.
++    if (CompactEventHookInit)
++    {
++        TVPRemoveCompactEventHook(this);
++        CompactEventHookInit = false;
++    }
++    TVPRemoveContinuousEventHook(&TransIdleCallback);
+ 
+     // stop transition
+     StopTransition();
+@@ -577,17 +590,13 @@
+     if (ArrayClearMethod)
+         ArrayClearMethod->Release(), ArrayClearMethod = NULL;
+ 
+-    // unregister from compact event hook
+-    if (CompactEventHookInit)
+-        TVPRemoveCompactEventHook(this);
+-
+     // cancel events once more
+     TVPCancelSourceEvents(Owner);
+ }
+ //---------------------------------------------------------------------------
+ void tTJSNI_BaseLayer::RegisterCompactEventHook()
+ {
+-    if (!CompactEventHookInit)
++    if (!Shutdown && !CompactEventHookInit)
+     {
+         TVPAddCompactEventHook(this);
+         CompactEventHookInit = true;
+diff --git a/core/main/TVPEvent.h b/core/main/TVPEvent.h
+--- a/core/main/TVPEvent.h
++++ b/core/main/TVPEvent.h
+@@ -278,6 +278,11 @@
+ /*]*/
+ //---------------------------------------------------------------------------
+ extern void TVPAddCompactEventHook(tTVPCompactEventCallbackIntf* cb);
++// Only for permanent static cache callbacks, registered once per library.
++extern void TVPAddPersistentCompactEventHook(tTVPCompactEventCallbackIntf* cb);
++// The embedded host runs multiple independent TJS heaps in one process.
++extern void TVPBeginEventSession();
++extern void TVPEndEventSession();
+ extern void TVPRemoveCompactEventHook(tTVPCompactEventCallbackIntf* cb);
+ 
+ extern void TVPDeliverCompactEvent(tjs_int level);
+diff --git a/core/main/TVPEvent.cpp b/core/main/TVPEvent.cpp
+--- a/core/main/TVPEvent.cpp
++++ b/core/main/TVPEvent.cpp
+@@ -193,6 +193,9 @@
+ 
+ bool TVPEventDisabled = false;
+ bool TVPEventInterrupting = false;
++// True once the last compact/save of a VR session has completed. No new
++// references into the old heap may be queued while it is being destroyed.
++static bool TVPEventSessionEnding = false;
+ 
+ //---------------------------------------------------------------------------
+ // TVPPostEvent
+@@ -205,6 +208,8 @@
+                   tjs_uint numargs,
+                   tTJSVariant* args)
+ {
++    if (TVPEventSessionEnding)
++        return;
+     bool evdisabled = TVPEventDisabled || TVPGetSystemEventDisabledState();
+ 
+     if ((flag & TVP_EPT_DISCARDABLE) && (TVPEventInterrupting || evdisabled))
+@@ -522,6 +527,8 @@
+ //---------------------------------------------------------------------------
+ void TVPDeliverAllEvents()
+ {
++    if (TVPEventSessionEnding)
++        return;
+     bool r;
+ 
+     if (!TVPEventInterrupting)
+@@ -601,6 +608,8 @@
+ bool TVPWindowUpdateEventsDelivering = false;
+ void TVPPostWindowUpdate(TVPWindow* window)
+ {
++    if (TVPEventSessionEnding)
++        return;
+ 
+     if (!TVPWindowUpdateEventsDelivering)
+     {
+@@ -665,6 +674,8 @@
+ //---------------------------------------------------------------------------
+ void TVPDeliverWindowUpdateEvents()
+ {
++    if (TVPEventSessionEnding)
++        return;
+     if (TVPWindowUpdateEventsDelivering)
+         return; // does not allow re-entering
+     TVPWindowUpdateEventsDelivering = true;
+@@ -699,6 +710,11 @@
+ //---------------------------------------------------------------------------
+ void TVPPostInputEvent(tTVPBaseInputEvent* ev, tjs_uint32 flags)
+ {
++    if (TVPEventSessionEnding)
++    {
++        delete ev;
++        return;
++    }
+     // flag check
+     if ((flags & TVP_EPT_DISCARDABLE) && (TVPEventDisabled || TVPGetSystemEventDisabledState()))
+     {
+@@ -822,12 +838,13 @@
+ 
+ static void TVPDestroyContinuousHandlerVector()
+ {
+-    std::vector<tTJSVariantClosure>::iterator i;
+-    for (i = TVPContinuousHandlerVector.begin(); i != TVPContinuousHandlerVector.end(); i++)
+-    {
+-        i->Release();
+-    }
+-    TVPContinuousHandlerVector.clear();
++    // Release may run a finalizer which unregisters or posts other handlers.
++    while (!TVPContinuousHandlerVector.empty())
++    {
++        auto handler = TVPContinuousHandlerVector.back();
++        TVPContinuousHandlerVector.pop_back();
++        handler.Release();
++    }
+ }
+ 
+ static tTVPAtExit TVPDestroyContinuousHandlerVectorAtExit(TVP_ATEXIT_PRI_PREPARE,
+@@ -835,6 +852,8 @@
+ //---------------------------------------------------------------------------
+ void TVPAddContinuousEventHook(tTVPContinuousEventCallbackIntf* cb)
+ {
++    if (TVPEventSessionEnding)
++        return;
+     TVPBeginContinuousEvent();
+     TVPContinuousEventVector.push_back(cb);
+ }
+@@ -952,6 +971,8 @@
+ //---------------------------------------------------------------------------
+ void TVPDeliverContinuousEvent()
+ {
++    if (TVPEventSessionEnding)
++        return;
+     if (TVPContinuousEventProcessing)
+         return;
+     TVPContinuousEventProcessing = true;
+@@ -980,6 +1001,8 @@
+ //---------------------------------------------------------------------------
+ void TVPAddContinuousHandler(tTJSVariantClosure clo)
+ {
++    if (TVPEventSessionEnding)
++        return;
+     std::vector<tTJSVariantClosure>::iterator i;
+     i = std::find(TVPContinuousHandlerVector.begin(), TVPContinuousHandlerVector.end(), clo);
+     if (i == TVPContinuousHandlerVector.end())
+@@ -1012,28 +1035,39 @@
+ // these are to reduce memory usage, like garbage collection, cache cleaning,
+ // or etc ...
+ //---------------------------------------------------------------------------
+-static std::vector<tTVPCompactEventCallbackIntf*> TVPCompactEventVector; // TODO 全静态生命周期？
++struct tTVPCompactHook
++{
++    tTVPCompactEventCallbackIntf* Callback;
++    bool Persistent;
++};
++static std::vector<tTVPCompactHook> TVPCompactEventVector;
+ bool TVPEnableGlobalHeapCompaction = false;
+ //---------------------------------------------------------------------------
+ void TVPAddCompactEventHook(tTVPCompactEventCallbackIntf* cb)
+ {
+-    TVPCompactEventVector.push_back(cb);
++    if (!TVPEventSessionEnding)
++        TVPCompactEventVector.push_back({cb, false});
++}
++//---------------------------------------------------------------------------
++void TVPAddPersistentCompactEventHook(tTVPCompactEventCallbackIntf* cb)
++{
++    TVPCompactEventVector.push_back({cb, true});
+ }
+ //---------------------------------------------------------------------------
+ void TVPRemoveCompactEventHook(tTVPCompactEventCallbackIntf* cb)
+ {
+-    std::vector<tTVPCompactEventCallbackIntf*>::iterator i;
+-    for (i = TVPCompactEventVector.begin(); i != TVPCompactEventVector.end();)
+-    {
+-        if (cb == *i)
+-            *i = NULL; // simply assign a null
+-        i++;
++    for (auto& hook : TVPCompactEventVector)
++    {
++        if (cb == hook.Callback)
++            hook.Callback = NULL; // do not erase while dispatching
+     }
+ }
+ //---------------------------------------------------------------------------
+ extern void TVPDoSaveSystemVariables();
+ void TVPDeliverCompactEvent(tjs_int level)
+ {
++    if (TVPEventSessionEnding)
++        return;
+     // must be called by each platforms's implementation
+     // std::vector<tTVPCompactEventCallbackIntf *>::iterator i;
+     if (TVPCompactEventVector.size())
+@@ -1046,8 +1080,8 @@
+             {
+                 try
+                 {
+-                    if (TVPCompactEventVector[i])
+-                        TVPCompactEventVector[i]->OnCompact(level);
++                    if (TVPCompactEventVector[i].Callback)
++                        TVPCompactEventVector[i].Callback->OnCompact(level);
+                     else
+                         emptyflag = true;
+                 }
+@@ -1061,14 +1095,10 @@
+             // the array has empty cell
+ 
+             // eliminate empty
+-            std::vector<tTVPCompactEventCallbackIntf*>::iterator i;
+-            for (i = TVPCompactEventVector.begin(); i != TVPCompactEventVector.end();)
+-            {
+-                if (*i == NULL)
+-                    i = TVPCompactEventVector.erase(i);
+-                else
+-                    i++;
+-            }
++            TVPCompactEventVector.erase(
++                std::remove_if(TVPCompactEventVector.begin(), TVPCompactEventVector.end(),
++                               [](const tTVPCompactHook& hook) { return !hook.Callback; }),
++                TVPCompactEventVector.end());
+         }
+     }
+     TVPDoSaveSystemVariables();
+@@ -1255,10 +1285,40 @@
+ //---------------------------------------------------------------------------
+ bool TVPGetSystemEventDisabledState()
+ {
+-    return !TVPSystemControl->GetEventEnabled();
+-}
+-//---------------------------------------------------------------------------
+-
++    return TVPSystemControl && !TVPSystemControl->GetEventEnabled();
++}
++//---------------------------------------------------------------------------
++
++//---------------------------------------------------------------------------
++// Called after stopping background event producers and the final compact/save,
++// but BEFORE deleting the TJS heap.
++void TVPEndEventSession()
++{
++    TVPEventSessionEnding = true;
++    // Drop non-owning per-session hooks without touching their targets.
++    // Static archive/graphics/font/scenario cache hooks survive because their
++    // one-time registration flags also survive, and their objects are still live.
++    TVPCompactEventVector.erase(
++        std::remove_if(TVPCompactEventVector.begin(), TVPCompactEventVector.end(),
++                       [](const tTVPCompactHook& hook) { return !hook.Persistent || !hook.Callback; }),
++        TVPCompactEventVector.end());
++    TVPContinuousEventVector.clear();
++    TVPEndContinuousEvent();
++    TVPDestroyContinuousHandlerVector();
++    TVPDestroyEventQueue();
++    TVPWinUpdateEventQueue.clear();
++}
++
++void TVPBeginEventSession()
++{
++    TVPExclusiveEventPosted = false;
++    TVPEventSequenceNumber = TVPEventSequenceNumberToProcess = 0;
++    TVPEventDisabled = TVPEventInterrupting = TVPEventInvoked = false;
++    TVPWindowUpdateEventsDelivering = false;
++    TVPProcessContinuousHandlerEventFlag = TVPContinuousEventProcessing = false;
++    TVPBreathing = false;
++    TVPEventSessionEnding = false;
++}
+ //---------------------------------------------------------------------------
+ static tjs_int TVPContinousHandlerLimitFrequency = 0;
+ //---------------------------------------------------------------------------
+diff --git a/core/archive/XP3Archive.cpp b/core/archive/XP3Archive.cpp
+--- a/core/archive/XP3Archive.cpp
++++ b/core/archive/XP3Archive.cpp
+@@ -661,7 +661,7 @@
+ {
+     if (!TVPClearSegmentCacheCallbackInit)
+     {
+-        TVPAddCompactEventHook(&TVPClearSegmentCacheCallback);
++        TVPAddPersistentCompactEventHook(&TVPClearSegmentCacheCallback);
+         TVPClearSegmentCacheCallbackInit = true;
+     }
+ 
+diff --git a/core/media/image/TVPGraphicsLoader.cpp b/core/media/image/TVPGraphicsLoader.cpp
+--- a/core/media/image/TVPGraphicsLoader.cpp
++++ b/core/media/image/TVPGraphicsLoader.cpp
+@@ -819,7 +819,7 @@
+         // graphic compact initialization
+         if (!TVPClearGraphicCacheCallbackInit)
+         {
+-            TVPAddCompactEventHook(&TVPClearGraphicCacheCallback);
++            TVPAddPersistentCompactEventHook(&TVPClearGraphicCacheCallback);
+             TVPClearGraphicCacheCallbackInit = true;
+         }
+ 
+@@ -936,7 +936,7 @@
+     // graphic compact initialization
+     if (!TVPClearGraphicCacheCallbackInit)
+     {
+-        TVPAddCompactEventHook(&TVPClearGraphicCacheCallback);
++        TVPAddPersistentCompactEventHook(&TVPClearGraphicCacheCallback);
+         TVPClearGraphicCacheCallbackInit = true;
+     }
+ 
+diff --git a/core/render/LayerBitmap.cpp b/core/render/LayerBitmap.cpp
+--- a/core/render/LayerBitmap.cpp
++++ b/core/render/LayerBitmap.cpp
+@@ -1923,7 +1923,7 @@
+     // compact interface initialization
+     if (!TVPClearFontCacheCallbackInit)
+     {
+-        TVPAddCompactEventHook(&TVPClearFontCacheCallback);
++        TVPAddPersistentCompactEventHook(&TVPClearFontCacheCallback);
+         TVPClearFontCacheCallbackInit = true;
+     }
+ 
+diff --git a/core/script/tjsNativeKAGParser.cpp b/core/script/tjsNativeKAGParser.cpp
+--- a/core/script/tjsNativeKAGParser.cpp
++++ b/core/script/tjsNativeKAGParser.cpp
+@@ -302,7 +302,7 @@
+     // compact interface initialization
+     if (!TVPClearScenarioCacheCallbackInit)
+     {
+-        TVPAddCompactEventHook(&TVPClearScenarioCacheCallback);
++        TVPAddPersistentCompactEventHook(&TVPClearScenarioCacheCallback);
+         TVPClearScenarioCacheCallbackInit = true;
+         TJSAddStaticToRegisterHeap([](void*) { TVPScenarioCache.Clear(); }, NULL);
+     }
+diff --git a/plugins/ExtKAGParser/ExtKAGParser.cpp b/plugins/ExtKAGParser/ExtKAGParser.cpp
+--- a/plugins/ExtKAGParser/ExtKAGParser.cpp
++++ b/plugins/ExtKAGParser/ExtKAGParser.cpp
+@@ -343,7 +343,7 @@
+     // compact interface initialization
+     if (!TVPClearScenarioCacheCallbackInit)
+     {
+-        TVPAddCompactEventHook(&TVPClearScenarioCacheCallback);
++        TVPAddPersistentCompactEventHook(&TVPClearScenarioCacheCallback);
+         TVPClearScenarioCacheCallbackInit = true;
+         TJSAddStaticToRegisterHeap([](void*) { TVPScenarioCache.Clear(); }, NULL);
+     }
+diff --git a/plugins/KAGParserEx/KAGParserEx.cpp b/plugins/KAGParserEx/KAGParserEx.cpp
+--- a/plugins/KAGParserEx/KAGParserEx.cpp
++++ b/plugins/KAGParserEx/KAGParserEx.cpp
+@@ -292,7 +292,7 @@
+     // compact interface initialization
+     if (!TVPClearScenarioCacheCallbackInit)
+     {
+-        TVPAddCompactEventHook(&TVPClearScenarioCacheCallback);
++        TVPAddPersistentCompactEventHook(&TVPClearScenarioCacheCallback);
+         TVPClearScenarioCacheCallbackInit = true;
+         TJSAddStaticToRegisterHeap([](void*) { TVPScenarioCache.Clear(); }, NULL);
+     }
+diff --git a/core/main/TVPWindow.h b/core/main/TVPWindow.h
+--- a/core/main/TVPWindow.h
++++ b/core/main/TVPWindow.h
+@@ -141,6 +141,7 @@
+ 
+     //----- interface to draw device
+     void SetDrawDeviceObject(const tTJSVariant& val);
++    void PrepareForScriptShutdown();
+     const tTJSVariant& GetDrawDeviceObject() const { return DrawDeviceObject; }
+     iTVPDrawDevice* GetDrawDevice() const { return DrawDevice; }
+     void ResetDrawDevice() {}
+diff --git a/core/main/TVPWindow.cpp b/core/main/TVPWindow.cpp
+--- a/core/main/TVPWindow.cpp
++++ b/core/main/TVPWindow.cpp
+@@ -98,14 +98,24 @@
+ 
+     if (pSprite != NULL)
+     {
+-        if (pSprite->texture != nullptr)
+-        {
+-            krkrsdl3::TVPDepartTexture(pSprite);
+-            krkrsdl3::TVPDestroyTexture(pSprite);
+-        }
++        // A device may already have released its borrowed texture. The sprite
++        // must still be removed from the compositor's non-owning global list.
++        krkrsdl3::TVPDepartTexture(pSprite);
++        krkrsdl3::TVPDestroyTexture(pSprite);
+         delete pSprite;
+         pSprite = nullptr;
+     }
++}
++//---------------------------------------------------------------------------
++void TVPWindow::PrepareForScriptShutdown()
++{
++    // TVPWindow survives TJSClearObjectHeap(), but its DrawDeviceObject does
++    // not. Sever both references while the native and TJS objects are valid.
++    ReleaseBorrowedTexture();
++    if (DrawDevice)
++        DrawDevice->SetWindowInterface(nullptr);
++    DrawDevice = nullptr;
++    DrawDeviceObject.Clear();
+ }
+ //---------------------------------------------------------------------------
+ bool TVPWindow::IsMainWindow() const
+diff --git a/core/main/TVPApplication.cpp b/core/main/TVPApplication.cpp
+--- a/core/main/TVPApplication.cpp
++++ b/core/main/TVPApplication.cpp
+@@ -86,6 +86,10 @@
+ 
+ bool tTVPApplication::StartApplication()
+ {
++#ifdef KRKR_VR_HOST
++    TVPBeginEventSession();
++    TVPStartupSuccess = false;
++#endif
+     TVPTerminated = false;
+     TVPTerminateOnWindowClose = true;
+     TVPTerminateOnNoWindowStartup = true;
+@@ -186,10 +190,24 @@
+     image_load_thread_ = NULL;
+     TVPDeliverCompactEvent(TVP_COMPACT_LEVEL_MAX);
+ 
++#ifdef KRKR_VR_HOST
++    // Keep the final compact/save in a live VM. Then discard all session
++    // callbacks and queued references before TJS force-deletes objects.
++    TVPEndEventSession();
++    for (tjs_int i = 0; i < TVPGetWindowCount(); ++i)
++        TVPGetWindowListAt(i)->PrepareForScriptShutdown();
++    if (TVPGetScriptEngine())
++        TVPUninitScriptEngine();
++    if (TVPSystemControl)
++        delete TVPSystemControl;
++    TVPSystemControl = NULL;
++    TVPSystemControlAlive = false;
++#else
+     if (TVPSystemControl)
+         delete TVPSystemControl;
+     TVPSystemControl = NULL;
+     TVPUninitScriptEngine();
++#endif
+     TVPClearAllAutoPath();
+     TVPClearAllWindows();
+     krkrsdl3::TVPClearAllTexture();

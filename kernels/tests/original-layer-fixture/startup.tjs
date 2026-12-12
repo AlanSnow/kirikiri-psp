@@ -1,0 +1,60 @@
+// Synthetic QA fixture. No commercial game files or saves are accessed.
+System.doCompact(100);
+class ProbeButton extends Layer {
+    var probe,downOK=false,clickOK=false;
+    function ProbeButton(window,parent,owner) { super.Layer(window,parent); probe=owner; }
+    function onMouseEnter() { probe.marker.fillRect(0,0,25,25,0xffffff00); }
+    function localOK(x,y) {
+        return x>=27 && x<=33 && y>=12 && y<=18 &&
+            left==20 && top==20 && width==60 && height==30;
+    }
+    function onMouseDown(x,y,button,shift) {
+        downOK=button==mbLeft && localOK(x,y); clickOK=false;
+    }
+    function onClick(x,y) {
+        clickOK=downOK && localOK(x,y);
+    }
+    function onMouseUp(x,y,button,shift) {
+        // KRKR delivers Click while mouse capture is still owned by the layer.
+        // Validate Down, actual Click and Up, not just a window-level tap.
+        probe.marker.fillRect(0,0,25,25,
+            downOK && clickOK && button==mbLeft && localOK(x,y) ? 0xffff00ff : 0xffff0000);
+        downOK=false; clickOK=false;
+    }
+}
+class OriginalLayerProbe extends Window {
+    var primary,layers,marker,overlay,button,charGroup,first,second;
+    function make(parent,name,type,x,y,w,h,color,custom=void) {
+        var l=custom===void ? new Layer(this,parent) : custom;
+        l.name=name; l.type=type;
+        l.face=type==ltOpaque ? dfOpaque : dfAlpha;
+        l.hasImage=true; l.imageWidth=w; l.imageHeight=h;
+        l.setSize(w,h); l.setPos(x,y);
+        l.fillRect(0,0,w,h,type==ltOpaque ? color & 0xffffff : color);
+        l.visible=true; layers.add(l); return l;
+    }
+    function OriginalLayerProbe() {
+        super.Window(); layers=[];
+        primary=new Layer(this,null); primary.name="primary"; primary.type=ltOpaque;
+        primary.setSize(1280,720); primary.imageWidth=1280; primary.imageHeight=720;
+        primary.fillRect(0,0,1280,720,0x102030);
+        innerWidth=1280; innerHeight=720;
+        var fore=new Layer(this,primary);
+        fore.name="fore"; fore.type=ltBinder; fore.hasImage=false;
+        fore.setSize(1280,720); fore.setPos(0,0); fore.visible=true; layers.add(fore);
+        make(fore,"base",ltOpaque,0,0,1280,720,0xff203040);
+        charGroup=make(fore,"charGroup",ltAlpha,200,100,240,160,0x00000000);
+        first=make(charGroup,"sprite",ltAlpha,10,10,40,40,0xffff0000);
+        second=make(charGroup,"sprite",ltAlpha,100,10,40,40,0xff0000ff);
+        var ui=make(fore,"messageGroup",ltAlpha,500,300,200,120,0x00000000);
+        button=make(ui,"button",ltAlpha,20,20,60,30,0xff00ff00,new ProbeButton(this,ui,this));
+        marker=make(fore,"messageMarker",ltAlpha,50,500,25,25,0xff808080);
+        overlay=make(fore,"bg_overlay",ltOpaque,650,315,40,35,0xff38a060);
+        overlay.visible=false; visible=true; update();
+    }
+    function onKeyDown(key,shift) {
+        if(key==32) { overlay.visible=!overlay.visible; update(); }
+        if(key==82) { marker.fillRect(0,0,25,25,0xff808080); update(); }
+    }
+}
+var originalLayerProbe=new OriginalLayerProbe();
