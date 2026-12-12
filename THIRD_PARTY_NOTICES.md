@@ -22,4 +22,4 @@
 - [SDL Android 源码及本项目对它的修改](app/src/main/java/org/libsdl/app/)遵循 [SDL 的 zlib 许可](app/src/main/assets/licenses/krkrsdl3/sdl3.txt)。修改过的文件已在开头标明。
 - Gradle Wrapper、Droid Sans Fallback 和随附的 Depth Anything V2 Small 量化模型适用 [Apache License 2.0](app/src/main/assets/licenses/krkrsdl3/Apache-2.0.txt)。版本与来源见上表。
 - 分发包含 libbpg 解码器的二进制文件时，还需核对 [LGPL 2.1](app/src/main/assets/licenses/krkrsdl3/LGPL-2.1.txt) 对源码及重新链接的要求。详见 [libbpg 说明](app/src/main/assets/licenses/krkrsdl3/libbpg-README.txt)。
-- 图标和演示图片不在根目录 MIT 授权范围内。复用这些素材前请确认相应授权。
+- 图标和演示图片（包括 [KRKR XR DEMO](demo/README.md) 的 AI 生成插画及界面图片）不在根目录 MIT 授权范围内。复用这些素材前请确认相应授权。

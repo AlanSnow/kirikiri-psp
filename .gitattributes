@@ -8,4 +8,6 @@ gradlew text eol=lf
 *.mp4 binary
 *.ttf binary
 *.onnx binary
+*.xp3 binary
 app/src/main/assets/licenses/** -text
+demo/startup.tjs text eol=lf

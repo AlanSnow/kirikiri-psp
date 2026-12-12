@@ -1,0 +1,389 @@
+// KRKR XR DEMO — original TJS2, no KAG or external plug-ins.
+// 1600 x 900. The file names and the layer names have different purposes:
+// the renderer recognizes base, char* and message* as three spatial planes.
+class XRDemo extends Window {
+    var rootLayer, backdrop, keeper, panda, banner, dialogue, options;
+    var veil, panel, scene = -1, modal = "", concealed = false;
+    var motion = 1, sizeIndex = 1, slot = 0, art = 0, lastShift = 0;
+    var words, chapter, sizes;
+    var backgroundFile = "", keeperFile = "", pandaLoaded = false;
+
+    function makeLayer(tag, blend = ltAlpha) {
+        var l = new Layer(this, rootLayer);
+        l.name = tag;
+        l.type = blend;
+        l.face = blend == ltOpaque ? dfOpaque : dfAlpha;
+        l.hasImage = true;
+        return l;
+    }
+
+    function picture(l, file, x = 0, y = 0) {
+        l.loadImages(file);
+        l.setSize(l.imageWidth, l.imageHeight);
+        l.setPos(x,y);
+        l.visible = true;
+    }
+
+    function background(file) {
+        if(backgroundFile != file) {
+            picture(backdrop, file);
+            backgroundFile = file;
+        }
+    }
+
+    function person(file, x, y) {
+        if(file != keeperFile) {
+            picture(keeper, file);
+            keeperFile = file;
+        }
+        keeper.setPos(x,y);
+        keeper.visible = true;
+    }
+
+    function animal(x,y) {
+        if(!pandaLoaded) {
+            picture(panda, "panda.png");
+            pandaLoaded = true;
+        }
+        panda.setPos(x,y);
+        panda.visible = true;
+    }
+
+    function XRDemo() {
+        super.Window();
+        caption = "KRKR XR DEMO";
+        rootLayer = new Layer(this,null);
+        rootLayer.name = "primary";
+        rootLayer.type = ltOpaque;
+        rootLayer.setSize(1600,900);
+        rootLayer.imageWidth = 1600;
+        rootLayer.imageHeight = 900;
+        rootLayer.fillRect(0,0,1600,900,0x20443c);
+        innerWidth = 1600;
+        innerHeight = 900;
+        backdrop = makeLayer("base",ltOpaque);
+        keeper = makeLayer("charKeeper");
+        panda = makeLayer("charPanda");
+        banner = makeLayer("messageMenu");
+        dialogue = makeLayer("message0");
+        options = makeLayer("messageChoice");
+        veil = makeLayer("messageShade");
+        panel = makeLayer("messagePanel");
+        veil.imageWidth = 1600;
+        veil.imageHeight = 900;
+        veil.setSize(1600,900);
+        veil.fillRect(0,0,1600,900,0x75102e27);
+        sizes = [24,28,32];
+        // Each slot stores a line id, never a script or an executable expression.
+        words = [
+            ["你好呀！我是来这里实习的高中生饲养员。","瞧，木台上那位小老师也在跟你打招呼呢！"],
+            ["今天的两位讲解员都到齐啦。你想先听哪一个？",""],
+            ["吉里吉里是一款游戏引擎。你看到的竹林、站在这里的我，","还有这段对白，都是它照着剧本安排出场的。"],
+            ["把剧本和图片装进 XP3，就像把整套绘本收进书包。","你刚才打开的，就是这样一个小小的故事包！"],
+            ["看左边的小屋，再看看小熊猫的爪子。","开启 3D 分层后，试着左右探头。用指针左右移动也能演示。"],
+            ["发现了吗？你只动了一点点，近处的小熊猫看起来却挪得更远，","远处的小屋几乎没动。这就是视差。"],
+            ["krkr XR 会把竹林、立绘和对白放在不同的深度。","换个角度看，原本被我挡住的竹子也露出来了。"],
+            ["这位小老师讲得怎么样？",""],
+            ["啪！这可是它最喜欢的下课铃。",""],
+            ["咦，你的头顶怎么还藏着一片竹叶呀？",""]
+        ];
+        chapter = ["初次见面","选择讲解","吉里吉里","XP3 封包","观察视差",
+                   "远近的差别","3D 分层","小老师","击掌","下课啦"];
+        showScene(-1);
+        visible = true;
+        update();
+    }
+
+    function hasChoice() { return scene == 1 || scene == 7 || scene == 9; }
+
+    function message() {
+        dialogue.visible = false;
+        options.visible = false;
+        if(concealed || scene < 0) return;
+        picture(dialogue, "message.png",80,644);
+        dialogue.font.height = sizes[sizeIndex];
+        for(var i=0; i<2; i++) {
+            if(words[scene][i] != "")
+                dialogue.drawText(82,81+i*43,words[scene][i],0x203f37,255,true);
+        }
+        if(hasChoice()) {
+            var file = scene == 1 ? "choice.png" : (scene == 7 ? "praise.png" : "again.png");
+            picture(options,file,240,360);
+        } else {
+            for(var j=0; j<6; j++)
+                dialogue.fillRect(1372+j,195+j*2,13-j*2,2,0xffef8939);
+        }
+    }
+
+    function hideAll() {
+        banner.visible = false;
+        keeper.visible = false;
+        panda.visible = false;
+        dialogue.visible = false;
+        options.visible = false;
+        veil.visible = false;
+        panel.visible = false;
+    }
+
+    function showScene(n) {
+        hideAll();
+        modal = "";
+        scene = n;
+        concealed = false;
+        lastShift = 0;
+        if(n < 0) {
+            background("title.jpg");
+            picture(banner,"main.png");
+        } else {
+            if(n >= 8) {
+                background("highfive.jpg");
+            } else {
+                background("bamboo.jpg");
+                person(n == 0 || n == 6 ? "wave.png" : "explain.png",379,39);
+                animal(1020,195);
+            }
+            message();
+        }
+        update();
+    }
+
+    function two(n) { return n < 10 ? "0"+n : ""+n; }
+    function saveName(k) { return System.dataPath+"krkr-xr-"+k+".ksd"; }
+
+    function readSlot(k) {
+        var f = saveName(k);
+        try {
+            if(!Storages.isExistentStorage(f)) return void;
+            var row = [];
+            row.load(f);
+            if(row.count >= 3 && row[0] == "KRKRXR1" && row[2].length == 16) {
+                for(var i=0; i<words.count; i++) {
+                    if(row[1] === (""+i)) return [i,row[2]];
+                }
+            }
+        } catch(e) {}
+        return [-1,""];
+    }
+
+    function writeSlot(k) {
+        var file = saveName(k);
+        var pending = file+".tmp";
+        var t = new Date();
+        var stamp = t.getYear()+"-"+two(t.getMonth()+1)+"-"+two(t.getDate())+" "+two(t.getHours())+":"+two(t.getMinutes());
+        var row = ["KRKRXR1",""+scene,stamp];
+        try {
+            if(typeof Storages.moveFile == "Object") {
+                row.save(pending);
+                if(!Storages.moveFile(pending,file)) return false;
+            } else {
+                row.save(file);
+            }
+            var verify = readSlot(k);
+            return verify !== void && verify[0] == scene && verify[1] == stamp;
+        } catch(e) { return false; }
+    }
+
+    function slots(note) {
+        panel.font.height = 25;
+        for(var k=1; k<=3; k++) {
+            var s = readSlot(k);
+            var label = "空白存档";
+            if(s !== void) {
+                label = s[0] < 0 ? "存档损坏" : chapter[s[0]]+"       "+s[1];
+            }
+            panel.drawText(589,338+(k-1)*109,label,0x246754,255,true);
+        }
+        if(note != "") {
+            panel.fillRect(462,622,674,50,0xfffffdf1);
+            panel.font.height = 22;
+            panel.drawText(478,635,note,0x116750,255,true);
+        }
+    }
+
+    function marker(x,y) {
+        panel.fillRect(x+18,y+40,60,4,0xff18936b);
+    }
+
+    function popup(kind, note = "") {
+        modal = kind;
+        veil.visible = true;
+        picture(panel,kind+".png");
+        if(kind == "save" || kind == "load") slots(note);
+        if(kind == "settings") {
+            marker(815+109*motion,401);
+            marker(815+109*sizeIndex,478);
+        }
+        update();
+    }
+
+    function commit() {
+        if(writeSlot(slot)) popup("save","已保存到 0"+slot+" 号存档。");
+        else popup("save","保存失败，请检查目录的写入权限和可用空间。");
+    }
+
+    function viewArt(index) {
+        art = (index+6)%6;
+        modal = "viewer";
+        hideAll();
+        if(art == 0) background("title.jpg");
+        else if(art == 2) background("highfive.jpg");
+        else {
+            background("bamboo.jpg");
+            if(art == 3 || art == 4) person(art == 3 ? "wave.png" : "explain.png",484,16);
+            if(art == 5) animal(1020,195);
+        }
+        picture(panel,"viewer.png");
+        update();
+    }
+
+    function cancel() {
+        if(modal == "viewer") {
+            showScene(-1);
+            popup("gallery");
+        } else if(modal == "overwrite") popup("save");
+        else if(modal != "") {
+            if(modal == "settings" && scene >= 0) message();
+            modal = "";
+            panel.visible = false;
+            veil.visible = false;
+            update();
+        } else if(concealed) toggleText();
+        else popup(scene < 0 ? "exit" : "home");
+    }
+
+    function inside(x,y,a,b,w,h) { return x>=a && y>=b && x<a+w && y<b+h; }
+
+    function panelClick(x,y) {
+        if(modal == "viewer") {
+            if(inside(x,y,0,395,100,110)) viewArt(art-1);
+            else if(inside(x,y,1500,395,100,110)) viewArt(art+1);
+            else cancel();
+            return;
+        }
+        if(modal == "gallery") {
+            for(var i=0;i<6;i++) {
+                if(inside(x,y,271+(i%3)*360,222+(i>=3?272:0),338,250)) {
+                    viewArt(i);
+                    return;
+                }
+            }
+            if(inside(x,y,1280,138,78,70) || !inside(x,y,224,119,1152,662)) cancel();
+            return;
+        }
+        if(modal == "save" || modal == "load") {
+            for(var k=1;k<=3;k++) {
+                if(!inside(x,y,464,301+(k-1)*109,672,103)) continue;
+                var s = readSlot(k);
+                if(modal == "save") {
+                    slot = k;
+                    if(s === void) commit();
+                    else popup("overwrite");
+                } else if(s !== void && s[0]>=0) showScene(s[0]);
+                else popup("load",s === void ? "这里还没有存档。" : "存档损坏，无法读取。");
+                return;
+            }
+            if(inside(x,y,1086,220,68,70) || !inside(x,y,420,197,760,506)) cancel();
+            return;
+        }
+        if(modal == "settings") {
+            if(inside(x,y,1080,298,80,82) || !inside(x,y,420,280,760,340)) {
+                cancel();
+                return;
+            }
+            for(var j=0; j<3; j++) {
+                if(inside(x,y,810+j*109,392,106,62)) motion = j;
+                if(inside(x,y,810+j*109,470,106,62)) sizeIndex = j;
+            }
+            resetOffset();
+            popup("settings");
+            return;
+        }
+        if(inside(x,y,modal == "home" ? 958 : 1018,448,modal == "home" ? 180 : 118,72)) {
+            if(modal == "home") showScene(-1);
+            else if(modal == "exit") System.terminate(0);
+            else if(modal == "overwrite") commit();
+        } else if(inside(x,y,463,448,127,72) || inside(x,y,1082,355,80,80) ||
+                  !inside(x,y,420,340,760,220)) cancel();
+    }
+
+    function toggleText() {
+        concealed = !concealed;
+        message();
+        update();
+    }
+
+    // The headset renderer always owns head tracking. A small independent
+    // pointer offset also lets a flat-screen user compare the two sprites.
+    function setOffset(dx) {
+        if(dx == lastShift) return;
+        lastShift = dx;
+        keeper.setPos(379-dx,39);
+        panda.setPos(1020-dx*2,195);
+        update();
+    }
+
+    function resetOffset() {
+        if(scene >= 4 && scene <= 6) setOffset(0);
+    }
+
+    function onMouseMove(x,y,shift) {
+        if(modal != "" || scene<4 || scene>6 || motion==0) return;
+        if(y>660) { resetOffset(); return; }
+        var d = int((x-800)*motion/48);
+        if(d < -32) d = -32;
+        if(d > 32) d = 32;
+        setOffset(d);
+    }
+
+    function nextLine() {
+        if(concealed) toggleText();
+        else if(!hasChoice()) showScene(scene+1);
+    }
+
+    function onMouseDown(x,y,button,shift) {
+        if(button == mbRight) { cancel(); return; }
+        if(button != mbLeft) return;
+        if(modal != "") { panelClick(x,y); return; }
+        if(scene < 0) {
+            if(inside(x,y,1425,20,160,74)) popup("gallery");
+            if(inside(x,y,133,387,352,78)) showScene(0);
+            if(inside(x,y,133,473,352,78)) popup("load");
+            if(inside(x,y,133,559,352,78)) popup("settings");
+            if(inside(x,y,133,645,352,78)) popup("exit");
+            return;
+        }
+        if(concealed) { toggleText(); return; }
+        if(inside(x,y,979,808,455,64)) {
+            var tool = int((x-979)/91);
+            if(tool == 0) popup("save");
+            if(tool == 1) popup("load");
+            if(tool == 2) popup("settings");
+            if(tool == 3) toggleText();
+            if(tool == 4) popup("home");
+            return;
+        }
+        if(scene == 1) {
+            if(inside(x,y,496,423,608,74)) showScene(2);
+            else if(inside(x,y,496,517,608,74)) showScene(4);
+        } else if(scene == 7) {
+            if(inside(x,y,496,401,608,68)) showScene(8);
+            else if(inside(x,y,496,478,608,68)) showScene(4);
+            else if(inside(x,y,496,555,608,68)) showScene(2);
+        } else if(scene == 9) {
+            if(inside(x,y,304,549,486,74)) showScene(-1);
+            else if(inside(x,y,810,549,486,74)) showScene(0);
+        } else nextLine();
+    }
+
+    function onKeyDown(key,shift) {
+        if(key==27) { cancel(); return; }
+        if(modal == "viewer" && (key==37 || key==39)) viewArt(art+(key==37?-1:1));
+        if(modal != "") return;
+        if(key==13 || key==32) nextLine();
+        else if(key==72 && scene>=0) toggleText();
+        else if(key==83 && scene>=0) popup("save");
+        else if(key==76) popup("load");
+        else if(scene>=4 && scene<=6 && (key==37 || key==39)) setOffset((key==37?-16:16)*motion);
+    }
+}
+var krkrXRDemo = new XRDemo();

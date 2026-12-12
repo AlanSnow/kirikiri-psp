@@ -67,6 +67,14 @@ fun GameLibraryScreen(store: KrkrLibraryStore, returnMessage: String?, onSpatial
             finally { working = false }
         }
     }
+    fun openDemo() = runTask("正在准备内置示例…") {
+        pickerRequestId = null
+        menuId = null
+        val demo = withContext(Dispatchers.IO) { store.prepareDemo() }
+        if (games.none { it == demo }) refresh()
+        message = ""
+        launchTarget = demo
+    }
     fun openImport(repair: LibraryGame? = null) {
         pickerRequestId = null
         menuId = null
@@ -186,6 +194,7 @@ fun GameLibraryScreen(store: KrkrLibraryStore, returnMessage: String?, onSpatial
     val overlayActive = importer != null || menuId != null || renameId != null || launchTarget != null
     val homeEnabled = enabled && !overlayActive
     val duplicateLabels = remember(games) { duplicateLocationLabels(games) }
+    val demoInLibrary = remember(games, store) { games.any(store::isDemo) }
 
     LibraryPanel {
         LibraryHome(
@@ -193,9 +202,14 @@ fun GameLibraryScreen(store: KrkrLibraryStore, returnMessage: String?, onSpatial
             enabled = homeEnabled, overlayActive = overlayActive,
             message = message.takeIf { !overlayActive }.orEmpty(), working = working,
             onAdd = { openImport() },
+            onDemo = if (demoInLibrary) null else ::openDemo,
             onSelect = { game ->
                 pickerRequestId = null
-                if (game.available) { message = ""; launchTarget = game } else openImport(game)
+                when {
+                    store.isDemo(game) -> openDemo()
+                    game.available -> { message = ""; launchTarget = game }
+                    else -> openImport(game)
+                }
             },
             onManage = { game -> pickerRequestId = null; message = ""; menuId = game.id },
         )
@@ -249,7 +263,7 @@ fun GameLibraryScreen(store: KrkrLibraryStore, returnMessage: String?, onSpatial
         if (menu != null) LibraryManageDialog(
             game = menu, store = store, enabled = enabled,
             onClose = { menuId = null },
-            onRepair = { openImport(menu) },
+            onRepair = { if (store.isDemo(menu)) openDemo() else openImport(menu) },
             onRename = {
                 renameId = menu.id
                 renameText = menu.title

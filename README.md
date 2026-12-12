@@ -12,7 +12,17 @@
 
 - **设备**　支持 PICO Spatial 的头显。当前构建面向 ARM64，最低要求 Android API 35。
 - **安装**　已有 APK 时，在头显的文件管理器里打开安装包，按提示完成安装。如果下载的是源码包，请先按[构建步骤](#构建)编译播放器内核和 APK。
-- **游戏**　请自备有权运行的吉里吉里游戏。本项目不附带商业游戏。想先试试 3D，可以使用仓库里的[分层演示场景](kernels/tests/SpatialDepthProbe/README.md)。
+- **游戏**　安装包内置 [KRKR XR DEMO](#内置示例来源)。其他作品请自行准备有权运行的吉里吉里游戏，本项目不附带商业游戏。
+
+### 体验内置示例
+
+1. 打开 **krkr XR**，在游戏库点 **体验示例**。无需下载游戏或授予公共存储访问权限。
+2. 选择 **2D 标准启动**，或勾选 **3D 分层（实验性）** 后点 **3D 启动**。
+3. 点 **开始游戏**，点击画面推进对白。可先听饲养员介绍吉里吉里，或直接选 **试试 3D 视差**。对照左侧小屋和右侧小熊猫，在 3D 分层模式下左右探头，或用指针移动体验。
+4. 在对白框点 **存档** 或 **读档**，有三个独立槽位。选 **给它一个击掌！** 可以看到剧情 CG。
+5. 下次点游戏库中的 **KRKR XR DEMO** 即可启动。移除记录后，点 **体验示例** 可恢复。
+
+首次打开会在应用私有目录写入约 4.91 MB 的封包，更新或修复时保留同目录下的存档。也可以单独下载 [data.xp3](app/src/main/assets/demos/krkr-xr/data.xp3)，放进单独的可写文件夹，按下方步骤添加。
 
 ### 添加游戏
 
@@ -50,7 +60,7 @@ krkr XR 使用一个 Android 应用模块 `:app`。主进程运行 Kotlin 与 Co
 
 ```mermaid
 flowchart TD
-    A["主进程 · HomeStage 与游戏库"] --> B["选择本地目录或 XP3 入口"]
+    A["主进程 · HomeStage 与游戏库"] --> B["内置示例、本地目录或 XP3 封包"]
     B -->|2D| C["独立进程 :classic · ClassicPlayerActivity"]
     C --> D["SDL3 + krkrsdl3_classic"]
     D --> E["PICO 平面窗口显示完整游戏画面"]
@@ -106,6 +116,7 @@ adb install -r .\app\build\outputs\apk\debug\app-debug.apk
 | `app/src/main/java/com/galgame/portalvr/krkr/` | JNI 桥、书库记录与播放会话 |
 | `app/src/main/java/com/galgame/portalvr/depth/` | 离线深度推理和缓存 |
 | `app/src/main/java/com/galgame/portalvr/platform/` | Android 入口和 2D 播放器 |
+| [`demo/`](demo/README.md) 与 [`data.xp3`](app/src/main/assets/demos/krkr-xr/data.xp3) | KRKR XR DEMO 的剧本、打包工具和内置封包 |
 | `app/src/test/` 与 `app/src/androidTest/` | 本地测试与设备回归测试 |
 | `kernels/patches/` 与 `kernels/tests/` | 固定版本的原生补丁和合成测试素材 |
 
@@ -114,6 +125,10 @@ adb install -r .\app\build\outputs\apk\debug\app-debug.apk
 ## 修改与引用的开源项目
 
 感谢 KiriKiri、krkrsdl3、SDL 和以下项目的维护者与贡献者。两种播放模式都基于 krkrsdl3。原生修改以补丁保存，Android 端适配代码直接保存在应用模块中。
+
+### 内置示例来源
+
+**KRKR XR DEMO** 是本项目制作的中文示例，使用 [TJS2 剧本](demo/startup.tjs) 和 [XP3 打包工具](demo/build.py)。主界面、竹林、饲养员、小熊猫和击掌 CG 的插画由 OpenAI 图像生成工具为本示例生成。脚本直接调用吉里吉里引擎，不依赖其他游戏的 XP3。操作、素材说明及重建方法见 [Demo 文档](demo/README.md)。
 
 ### 在上游代码基础上的修改
 

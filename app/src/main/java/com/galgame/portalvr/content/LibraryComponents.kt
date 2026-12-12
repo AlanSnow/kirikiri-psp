@@ -125,7 +125,7 @@ internal fun LibraryDivider() {
 internal fun LibraryHome(
     games: List<LibraryGame>, loaded: Boolean, store: KrkrLibraryStore,
     duplicateLabels: Map<String, String>, enabled: Boolean, overlayActive: Boolean,
-    message: String, working: Boolean, onAdd: () -> Unit,
+    message: String, working: Boolean, onAdd: () -> Unit, onDemo: (() -> Unit)?,
     onSelect: (LibraryGame) -> Unit, onManage: (LibraryGame) -> Unit,
 ) {
     val shelf = remember(games) { libraryShelf(games) }
@@ -140,6 +140,7 @@ internal fun LibraryHome(
             }
             Spacer(Modifier.weight(1f))
             if (loaded && games.isNotEmpty()) {
+                if (onDemo != null) LibraryButton("体验示例", enabled = enabled, onClick = onDemo)
                 LibraryButton("＋ 添加游戏", tone = LibraryButtonTone.Primary, enabled = enabled, onClick = onAdd)
             }
         }
@@ -147,7 +148,7 @@ internal fun LibraryHome(
         Box(Modifier.fillMaxWidth().weight(1f)) {
             when {
                 !loaded -> Text("正在加载…", Modifier.align(Alignment.Center), color = LibraryInk.Muted, fontSize = 18.sp)
-                shelf.featured == null -> EmptyShelf(enabled, onAdd)
+                shelf.featured == null -> EmptyShelf(enabled, onAdd, onDemo)
                 else -> BoxWithConstraints(Modifier.fillMaxSize()) {
                     val wide = maxWidth >= 650.dp
                     val columns = when {
@@ -183,14 +184,17 @@ internal fun LibraryHome(
 }
 
 @Composable
-private fun EmptyShelf(enabled: Boolean, onAdd: () -> Unit) {
+private fun EmptyShelf(enabled: Boolean, onAdd: () -> Unit, onDemo: (() -> Unit)?) {
     Column(Modifier.fillMaxSize().clip(LibraryInk.CardShape).background(LibraryInk.Inset)
         .border(1.dp, LibraryInk.Line, LibraryInk.CardShape),
         verticalArrangement = Arrangement.spacedBy(18.dp, Alignment.CenterVertically),
         horizontalAlignment = Alignment.CenterHorizontally) {
         BookMotif(large = true)
         Text("还没有游戏", color = LibraryInk.Paper, fontSize = 25.sp, fontWeight = FontWeight.SemiBold)
-        LibraryButton("＋ 添加游戏", tone = LibraryButtonTone.Primary, enabled = enabled, onClick = onAdd)
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            if (onDemo != null) LibraryButton("体验示例", enabled = enabled, onClick = onDemo)
+            LibraryButton("＋ 添加游戏", tone = LibraryButtonTone.Primary, enabled = enabled, onClick = onAdd)
+        }
     }
 }
 
@@ -487,7 +491,8 @@ internal fun LibraryManageDialog(game: LibraryGame, store: KrkrLibraryStore, ena
                 Text(source, color = LibraryInk.Paper, fontSize = 13.sp)
             }
         }
-        if (!game.available) LibraryButton("重新选择目录", Modifier.fillMaxWidth(), tone = LibraryButtonTone.Primary, enabled = enabled, onClick = onRepair)
+        if (!game.available) LibraryButton(if (store.isDemo(game)) "恢复内置示例" else "重新选择目录",
+            Modifier.fillMaxWidth(), tone = LibraryButtonTone.Primary, enabled = enabled, onClick = onRepair)
         LibraryButton("重命名", Modifier.fillMaxWidth(), enabled = enabled, onClick = onRename)
         LibraryDivider()
         LibraryButton("从游戏库移除（保留文件）", Modifier.fillMaxWidth(), tone = LibraryButtonTone.Danger, enabled = enabled, onClick = onRemove)

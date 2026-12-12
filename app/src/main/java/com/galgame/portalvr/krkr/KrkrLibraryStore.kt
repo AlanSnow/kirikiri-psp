@@ -35,6 +35,8 @@ class KrkrLibraryStore(context: Context) {
     private val app = context.applicationContext
     private val recordsFile = AtomicFile(File(app.filesDir, "game_library.json"))
     private val coverDir = File(app.filesDir, "game_covers")
+    private val demoDir = File(app.filesDir, BundledDemo.DIRECTORY)
+    private val demoPath = canonical(demoDir)
     private val entries = linkedMapOf<String, LibraryGame>()
     private val excluded = linkedSetOf<String>()
     private var loaded = false
@@ -176,6 +178,17 @@ class KrkrLibraryStore(context: Context) {
         verified.forEach { entries[it.path] = it }
         if (changed) persist()
         return verified.sortedWith(compareByDescending<LibraryGame> { it.lastPlayedAt }.thenByDescending { it.addedAt }.thenBy { it.title })
+    }
+
+    fun isDemo(game: LibraryGame): Boolean = game.path == demoPath
+
+    /** Called on demand on the IO dispatcher. Persist the entry for the separate 2D process. */
+    @Synchronized
+    fun prepareDemo(): LibraryGame {
+        BundledDemo.install(demoDir) { app.assets.open(BundledDemo.ASSET) }
+        ensureLoaded()
+        return entries[demoPath]?.takeIf { it.available && it.xp3Count == 1 }
+            ?: add(demoDir, title = BundledDemo.TITLE)
     }
 
     @Synchronized

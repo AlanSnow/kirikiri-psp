@@ -63,6 +63,7 @@ google-services.json
 /docs/launcher-icon/
 **/savedata/
 *.xp3
+!/app/src/main/assets/demos/krkr-xr/data.xp3
 *.ksd
 *.tjs.log
 pico-doctor*.json
@@ -72,3 +73,4 @@ logcat*.txt
 *.tmp
 *.orig
 *.rej
+/demo/out/
