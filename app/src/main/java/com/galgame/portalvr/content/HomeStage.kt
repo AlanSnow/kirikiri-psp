@@ -609,11 +609,6 @@ private fun PortalStage(game: KrkrGameEntry?, onReturn: (String?) -> Unit, libra
     var layerCapabilities by remember(game?.id) {
         mutableStateOf(if (game == null) LayerCapabilities.DEMO else LayerCapabilities.PENDING)
     }
-    val gazeController = remember { GazeTurnController() }
-    val gazeStore = remember(context) { GazeTurnSettingsStore(context) }
-    var gazeSettings by remember(gazeStore) { mutableStateOf(gazeStore.load()) }
-    var hudBlocking by remember { mutableStateOf(true) }
-    var nativeMenuRequested by remember { mutableStateOf(false) }
     val containerState = LocalSpatialContainerStateManager.current
     val containerStateOwner = LocalSpatialContainerStateOwner.current
     val sessionMutex = engineSessionMutex
@@ -653,7 +648,6 @@ private fun PortalStage(game: KrkrGameEntry?, onReturn: (String?) -> Unit, libra
     fun syncInputGate(): Boolean {
         val allowed = gameplayAllowedNow()
         inputGate.available(allowed, android.os.SystemClock.uptimeMillis())
-        if (!allowed) gazeController.available(false)
         return allowed
     }
 
@@ -677,7 +671,6 @@ private fun PortalStage(game: KrkrGameEntry?, onReturn: (String?) -> Unit, libra
         containerStateOwner.stateObservable.addObserver(observer)
         onDispose {
             inputGate.available(false, android.os.SystemClock.uptimeMillis())
-            gazeController.available(false)
             containerStateOwner.stateObservable.removeObserver(observer)
         }
     }
@@ -692,25 +685,6 @@ private fun PortalStage(game: KrkrGameEntry?, onReturn: (String?) -> Unit, libra
         eventUptimeMs: Long? = null,
         action: () -> Unit,
     ): Boolean = liveRunning && syncInputGate() && inputGate.dispatch(epoch, gesture, eventUptimeMs, action)
-
-    fun clickLive(x: Float, y: Float, gesture: Long? = null): Boolean = dispatchLive(gesture = gesture) {
-        // Preserve the explicit native menu guard until ordinary game input resumes.
-        nativeMenuRequested = false
-        gazeController.cancel()
-        KrkrNativeBridge.injectClickSafe(x, y)
-    }
-
-    fun menuInput(epoch: Long? = null, gesture: Long? = null, action: () -> Unit): Boolean =
-        dispatchLive(epoch = epoch, gesture = gesture) {
-            nativeMenuRequested = true
-            gazeController.available(false)
-            action()
-        }
-
-    fun toggleSkip(held: Boolean, epoch: Long? = null) {
-        if (liveRunning && syncInputGate() && inputGate.setSkipToggle(held, epoch) && held)
-            gazeController.available(false)
-    }
 
     val requestReturn: () -> Unit = {
         returnRequested = true
@@ -774,7 +748,6 @@ private fun PortalStage(game: KrkrGameEntry?, onReturn: (String?) -> Unit, libra
             } finally {
                 session?.close()
                 inputGate.available(false, android.os.SystemClock.uptimeMillis())
-                gazeController.available(false)
                 if (!holder.disposed) {
                     runCatching { holder.resetLiveLayers() }.onFailure {
                         Log.e("HomeStage", "Layer scene reset failed during session teardown")
@@ -957,16 +930,6 @@ private fun PortalStage(game: KrkrGameEntry?, onReturn: (String?) -> Unit, libra
         } catch (error: CancellationException) { throw error }
         catch (error: Exception) { handleLayoutFailure(error) }
     }
-    // Flat CG/composited game frames can still advance dialogue; only actual
-    // input guards (focus, presentation, menu, dwell, skip) decide permission.
-    fun gazeAllowedNow(): Boolean = gameplayAllowedNow() && inputGate.state.allowsGaze(
-        enabled = gazeSettings.enabled, live = liveRunning, hudBlocking = hudBlocking,
-        nativeMenuRequested = nativeMenuRequested, hasBadge = badge.isNotEmpty(),
-    )
-    val gazeAllowed = gameplayAllowedNow() && inputState.allowsGaze(
-        enabled = gazeSettings.enabled, live = liveRunning, hudBlocking = hudBlocking,
-        nativeMenuRequested = nativeMenuRequested, hasBadge = badge.isNotEmpty(),
-    )
     fun advanceDemo() {
         lineIndex = (lineIndex + 1) % GalgameScript.lines.size
         currentMood = GalgameScript.lines[lineIndex].mood
@@ -978,7 +941,7 @@ private fun PortalStage(game: KrkrGameEntry?, onReturn: (String?) -> Unit, libra
         modifier = Modifier.fillMaxSize(),
         attachments = {
             AttachmentPanel(id = ATTACHMENT_PORTAL_INPUT) {
-                // Only the sharp 16:9 core accepts KRKR gaze/click input; ambient padding is visual only.
+                // Only the sharp 16:9 core accepts KRKR pointer input; ambient padding is visual only.
                 Box(Modifier.width(gamePanelWidth).height(gamePanelWidth * (9f / 16f))
                     .onSizeChanged { inputSizePx = it }
                     .drawBehind {
@@ -1011,12 +974,10 @@ private fun PortalStage(game: KrkrGameEntry?, onReturn: (String?) -> Unit, libra
                         awaitEachGesture {
                             val down = awaitFirstDown(requireUnconsumed = true)
                             down.consume()
-                            gazeController.cancel()
                             // awaitEachGesture drains the remaining pointer events
                             // even when the down began while input was blocked.
                             if (!syncInputGate()) return@awaitEachGesture
                             val gesture = inputGate.beginGesture(down.uptimeMillis) ?: return@awaitEachGesture
-                            gazeController.available(false)
                             val origin = down.position
                             val tapLimit = size.width * (48f / 640f)
                             val swipeLimit = size.width * (72f / 640f)
@@ -1057,18 +1018,20 @@ private fun PortalStage(game: KrkrGameEntry?, onReturn: (String?) -> Unit, libra
                                     val dx = last.x-origin.x
                                     val dy = last.y-origin.y
                                     if (liveRunning && dx > swipeLimit && abs(dx)>abs(dy)*1.3f) {
-                                        menuInput(gesture = gesture) {
+                                        dispatchLive(gesture = gesture) {
                                             KrkrNativeBridge.injectRightClickSafe(.5f,.5f); badge = "右键菜单"
                                         }
                                     } else if (liveRunning && abs(dy)>swipeLimit && abs(dy)>abs(dx)*1.3f) {
-                                        menuInput(gesture = gesture) {
+                                        dispatchLive(gesture = gesture) {
                                             KrkrNativeBridge.injectWheelSafe(if (dy>0) 120 else -120,.5f,.5f); badge = if(dy>0) "回看历史" else "向前"
                                         }
                                     } else if (!moved && elapsed < 450) {
                                         if (liveRunning && size.width > 0 && size.height > 0) {
                                             val x = (origin.x / size.width).coerceIn(0f, 1f)
                                             val y = (origin.y / size.height).coerceIn(0f, 1f)
-                                            clickLive(x, y, gesture)
+                                            dispatchLive(gesture = gesture) {
+                                                KrkrNativeBridge.injectClickSafe(x, y)
+                                            }
                                         } else if (game == null && syncInputGate()) {
                                             inputGate.dispatch(gesture = gesture) { advanceDemo() }
                                         }
@@ -1082,8 +1045,7 @@ private fun PortalStage(game: KrkrGameEntry?, onReturn: (String?) -> Unit, libra
                             }
                         }
                     })
-                    // Keep the demo's dialogue inside the sharp game core too. Unlike the
-                    // settings capsule this text does not disappear when gaze moves away.
+                    // Keep the demo's dialogue inside the sharp game core.
                     if (!liveRunning || status.isNotEmpty()) {
                         Box(
                             Modifier.align(Alignment.BottomCenter).fillMaxWidth()
@@ -1099,10 +1061,9 @@ private fun PortalStage(game: KrkrGameEntry?, onReturn: (String?) -> Unit, libra
                     }
                 }
             }
-            // Both controls share one fixed-size attachment, outside the game core.
-            // No separate gaze window, no material-driven opacity or animated hit geometry.
+            // Keep the gear centered above the game even when the menu collapses.
             AttachmentPanel(id = ATTACHMENT_HUD) {
-                Box(Modifier.width(820.dp).height(70.dp)) {
+                Box(Modifier.width(PortalHudWidth).height(70.dp)) {
                     if (editingLayers) return@Box
                     // Capture the epoch of this set of gameplay controls; a
                     // delayed onClick from an old rendered chip cannot act on
@@ -1115,16 +1076,6 @@ private fun PortalStage(game: KrkrGameEntry?, onReturn: (String?) -> Unit, libra
                         gameplayInputAllowed = liveRunning && gameplayAllowedNow() && inputState.available,
                         gameplayInputEpoch = hudEpoch,
                         transientBadge = badge,
-                        gazeSettings = gazeSettings,
-                        onGazeSettings = { updated ->
-                            gazeController.cancel()
-                            gazeSettings = updated
-                            if (!gazeStore.save(updated)) Log.w("GazeTurn", "Could not persist dwell settings")
-                        },
-                        onBlockingChanged = { blocking ->
-                            hudBlocking = blocking
-                            if (blocking) gazeController.available(false)
-                        },
                         onReturn = { requestReturn() },
                         onOpenLayers = {
                             if (game != null && liveRunning && !holder.disposed && !returnRequested && draft == null) {
@@ -1135,30 +1086,21 @@ private fun PortalStage(game: KrkrGameEntry?, onReturn: (String?) -> Unit, libra
                             }
                         },
                         onSkip = {
-                            toggleSkip(!inputGate.state.skipToggle, hudEpoch)
+                            if (liveRunning && syncInputGate()) {
+                                inputGate.setSkipToggle(!inputGate.state.skipToggle, hudEpoch)
+                            }
                         },
                         onRightClick = {
-                            menuInput(epoch = hudEpoch) {
+                            dispatchLive(epoch = hudEpoch) {
                                 KrkrNativeBridge.injectRightClickSafe(.5f, .5f); badge = "右键菜单"
                             }
                         },
                         onBacklog = {
-                            menuInput(epoch = hudEpoch) {
+                            dispatchLive(epoch = hudEpoch) {
                                 KrkrNativeBridge.injectWheelSafe(120, .5f, .5f); badge = "回看历史"
                             }
                         },
                     )
-
-                    if (gazeSettings.enabled && liveRunning && !returnRequested) {
-                        GazeTurnTarget(
-                            modifier = Modifier.align(Alignment.TopEnd).padding(top = 2.dp, end = 8.dp),
-                            controller = gazeController,
-                            settings = gazeSettings,
-                            allowed = gazeAllowed,
-                            allowedNow = { gazeAllowedNow() },
-                            onAdvance = { if (gazeAllowedNow()) clickLive(.5f, .5f) },
-                        )
-                    }
                 }
             }
             AttachmentPanel(id = ATTACHMENT_LAYER_EDITOR) {
@@ -1245,8 +1187,8 @@ private fun PortalStage(game: KrkrGameEntry?, onReturn: (String?) -> Unit, libra
                 root.addChild(hud)
                 hud.components.get<TransformComponent>()?.apply {
                     setPosition(Vector3(0f, PORTAL_HEIGHT * .5f + .062f, .055f))
-                    val panelWidthMeters = converter.dpToLength(820.dp, LengthUnit.Meters)
-                    if (panelWidthMeters > 0f) setScaleVector(Vector3(1.12f / panelWidthMeters))
+                    val panelWidthMeters = converter.dpToLength(PortalHudWidth, LengthUnit.Meters)
+                    if (panelWidthMeters > 0f) setScaleVector(Vector3(.765f / panelWidthMeters))
                 }
             }
 

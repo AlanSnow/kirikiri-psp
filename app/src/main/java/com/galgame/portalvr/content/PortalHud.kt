@@ -22,7 +22,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -44,11 +43,11 @@ import androidx.compose.ui.unit.sp
 import com.pico.spatial.ui.design.Text
 import kotlinx.coroutines.delay
 
+internal val PortalHudWidth = 560.dp
 private val gearSize = 44.dp
 private val glassShape = RoundedCornerShape(22.dp)
 
-/** Fixed-size header HUD with a stationary gear and one parent hover region. It
- * shares the header attachment with the optional gaze target; no compositor glass. */
+/** The gear stays centered while the two control groups expand around it. */
 @Composable
 internal fun PortalHud(
     live: Boolean,
@@ -56,9 +55,6 @@ internal fun PortalHud(
     gameplayInputAllowed: Boolean,
     gameplayInputEpoch: Long,
     transientBadge: String,
-    gazeSettings: GazeTurnSettings,
-    onGazeSettings: (GazeTurnSettings) -> Unit,
-    onBlockingChanged: (Boolean) -> Unit,
     onReturn: () -> Unit,
     onOpenLayers: () -> Unit,
     onSkip: () -> Unit,
@@ -66,38 +62,24 @@ internal fun PortalHud(
     onBacklog: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val expandedWidth = if (live) 560.dp else 220.dp
+    val expandedWidth = if (live) PortalHudWidth else 220.dp
     // Anchor the gear to the center of the aperture in both menu states.
     val sideWidth = (expandedWidth - gearSize) / 2
-    val anchorWidth = 700.dp
     var state by remember { mutableStateOf(PortalHudState.enter(SystemClock.elapsedRealtime())) }
-    var gazePanelOpen by remember { mutableStateOf(false) }
-    val latestBlocking by rememberUpdatedState(onBlockingChanged)
-    fun updateState(next: PortalHudState) {
-        val changed = state.expanded != next.expanded
-        state = next
-        if (changed) {
-            if (!next.expanded) gazePanelOpen = false
-            latestBlocking(next.expanded)
-        }
-    }
     LaunchedEffect(state.deadlineMs) {
         val deadline = state.deadlineMs ?: return@LaunchedEffect
         delay((deadline - SystemClock.elapsedRealtime()).coerceAtLeast(0L))
-        updateState(state.advance(SystemClock.elapsedRealtime()))
+        state = state.advance(SystemClock.elapsedRealtime())
     }
-    LaunchedEffect(Unit) { latestBlocking(state.expanded) }
-    LaunchedEffect(live) { if (!live) gazePanelOpen = false }
-
     val gearInteraction = remember { MutableInteractionSource() }
     val gearHovered by gearInteraction.collectIsHoveredAsState()
     val fill = Brush.verticalGradient(listOf(Color(0xF12C3132), Color(0xF0181D1E)))
     val rim = Brush.verticalGradient(listOf(Color(0x55F7F1E5), Color(0x1AF7F1E5)))
     fun action(block: () -> Unit) {
-        updateState(state.controlClicked(SystemClock.elapsedRealtime()))
+        state = state.controlClicked(SystemClock.elapsedRealtime())
         block()
     }
-    Column(modifier.width(anchorWidth), horizontalAlignment = Alignment.CenterHorizontally) {
+    Column(modifier.width(expandedWidth), horizontalAlignment = Alignment.CenterHorizontally) {
         Box(
             Modifier.width(if (state.expanded) expandedWidth else gearSize).height(gearSize)
                 .pointerInput(Unit) {
@@ -105,13 +87,13 @@ internal fun PortalHud(
                         while (true) {
                             val event = awaitPointerEvent(PointerEventPass.Initial)
                             if (event.type == PointerEventType.Exit) {
-                                updateState(state.hover(false, SystemClock.elapsedRealtime()))
+                                state = state.hover(false, SystemClock.elapsedRealtime())
                             } else if (event.type == PointerEventType.Enter || event.type == PointerEventType.Move) {
                                 val change = event.changes.firstOrNull() ?: continue
                                 if (change.pressed || change.previousPressed) continue
                                 val p = change.position
                                 val inside = p.x >= 0f && p.y >= 0f && p.x < size.width && p.y < size.height
-                                updateState(state.hover(inside, SystemClock.elapsedRealtime()))
+                                state = state.hover(inside, SystemClock.elapsedRealtime())
                             }
                         }
                     }
@@ -125,21 +107,11 @@ internal fun PortalHud(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
                 ) {
-                    if (gazePanelOpen && live) {
-                        GlassChip("‹ 返回", false, true, "hud-gaze-back") { action { gazePanelOpen = false } }
-                        Text("眼控翻页", fontSize = 13.sp, color = PortalUiPalette.Text)
+                    GlassChip("游戏库", false, true, "hud-library") { action(onReturn) }
+                    if (live) {
                         HudDivider()
-                        GlassChip(if (gazeSettings.enabled) "已开启" else "已关闭", gazeSettings.enabled, true, "hud-gaze-toggle", selectable = true) {
-                            action { onGazeSettings(GazeTurnSettings.of(!gazeSettings.enabled, gazeSettings.dwellMs)) }
-                        }
-                    } else {
-                        GlassChip("游戏库", false, true, "hud-library") { action(onReturn) }
-                        if (live) {
-                            HudDivider()
-                            GlassChip("图层", false, true, tag = "hud-layers", actionLabel = "打开图层编辑器", emphasized = true) {
-                                action(onOpenLayers)
-                            }
-                            GlassChip("眼控翻页", gazeSettings.enabled, true, "hud-gaze", selectable = true) { action { gazePanelOpen = true } }
+                        GlassChip("图层", false, true, tag = "hud-layers", actionLabel = "打开图层编辑器", emphasized = true) {
+                            action(onOpenLayers)
                         }
                     }
                 }
@@ -148,18 +120,7 @@ internal fun PortalHud(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
                 ) {
-                    if (gazePanelOpen && live) {
-                        Text("停留", fontSize = 13.sp, color = PortalUiPalette.Text)
-                        GlassChip("−", false, gazeSettings.dwellMs > GazeTurnSettings.MIN_MS, "hud-gaze-shorter", "缩短眼控停留时间") {
-                            action { onGazeSettings(GazeTurnSettings.of(gazeSettings.enabled, gazeSettings.dwellMs - GazeTurnSettings.STEP_MS)) }
-                        }
-                        Box(Modifier.width(72.dp), contentAlignment = Alignment.Center) {
-                            Text("${gazeSettings.dwellMs} ms", fontSize = 13.sp, color = PortalUiPalette.Text, maxLines = 1)
-                        }
-                        GlassChip("+", false, gazeSettings.dwellMs < GazeTurnSettings.MAX_MS, "hud-gaze-longer", "延长眼控停留时间") {
-                            action { onGazeSettings(GazeTurnSettings.of(gazeSettings.enabled, gazeSettings.dwellMs + GazeTurnSettings.STEP_MS)) }
-                        }
-                    } else if (live) {
+                    if (live) {
                         key(gameplayInputEpoch) {
                             GlassChip("快进", skipping, gameplayInputAllowed, "hud-skip", selectable = true) { action(onSkip) }
                             GlassChip("游戏菜单", false, gameplayInputAllowed, "hud-menu") { action(onRightClick) }
@@ -178,7 +139,7 @@ internal fun PortalHud(
                         else -> "保持设置展开"
                     } }
                     .clickable(interactionSource = gearInteraction, indication = null, role = Role.Button) {
-                        updateState(state.gearClicked(SystemClock.elapsedRealtime()))
+                        state = state.gearClicked(SystemClock.elapsedRealtime())
                     },
                 contentAlignment = Alignment.Center,
             ) {
@@ -190,13 +151,8 @@ internal fun PortalHud(
                 }
             }
         }
-        if (state.expanded && (gazePanelOpen || skipping || transientBadge.isNotEmpty())) {
-            val feedback = when {
-                gazePanelOpen -> "悬停翻页 · 移开后重新触发"
-                transientBadge.isNotEmpty() -> transientBadge
-                else -> "快进中"
-            }
-            if (feedback.isNotEmpty()) Text(feedback, modifier = Modifier.padding(top = 3.dp),
+        if (state.expanded && (skipping || transientBadge.isNotEmpty())) {
+            Text(transientBadge.ifEmpty { "快进中" }, modifier = Modifier.padding(top = 3.dp),
                 fontSize = 11.sp, color = PortalUiPalette.Muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }

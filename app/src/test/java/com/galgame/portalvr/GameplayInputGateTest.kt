@@ -1,8 +1,6 @@
 package com.galgame.portalvr
 
 import com.galgame.portalvr.content.GameplayInputGate
-import com.galgame.portalvr.content.GazeTurnSettings
-import com.galgame.portalvr.content.GazeTurnState
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -91,38 +89,5 @@ class GameplayInputGateTest {
         assertEquals(listOf(true, false), ctrlWrites)
         input.available(false, 4)
         assertEquals(listOf(true, false), ctrlWrites)
-    }
-
-    @Test fun gazeDoesNotDependOnBackgroundSeparationButKeepsExplicitGuards() {
-        val settings = GazeTurnSettings.of(enabled = true)
-        fun allowed(
-            enabled: Boolean = true, live: Boolean = true, hud: Boolean = false,
-            menu: Boolean = false, badge: Boolean = false,
-        ) = input.state.allowsGaze(enabled, live, hud, menu, badge)
-        assertFalse(allowed())
-        input.available(true, 0) // committed separated BG or flat CG: same permission
-        assertTrue(allowed())
-        assertFalse(allowed(enabled = false))
-        assertFalse(allowed(live = false))
-        assertFalse(allowed(hud = true))
-        assertFalse(allowed(menu = true))
-        assertFalse(allowed(badge = true))
-        val press = requireNotNull(input.beginGesture(1))
-        assertFalse(allowed())
-        input.finishGesture(press)
-        input.setSkipToggle(true)
-        assertFalse(allowed())
-        input.setSkipToggle(false)
-        assertTrue(allowed())
-
-        // Fast close/open still cancels an already-hovered dwell. Reopening
-        // cannot synthesize a fresh entry or trigger on the new frame.
-        var dwell = GazeTurnState().available(allowed()).hover(true, 0, settings)
-        input.available(false, 100)
-        dwell = dwell.available(allowed())
-        input.available(true, 101)
-        dwell = dwell.available(allowed())
-        assertFalse(dwell.tick(1000).advance)
-        assertTrue(dwell.hover(false, 1000, settings).hover(true, 1160, settings).tick(1810).advance)
     }
 }

@@ -109,7 +109,7 @@ try {
     Invoke-Device @('install',$testApk)
     $testInstalled = $true
     $classes = @('KrkrMovieOverlayTest','OriginalLayerSessionTest','ClassicPlayerControlsTest',
-        'EdgeOutpaintBlurTest','GazeTurnSettingsStoreTest','KrkrLibraryStoreTest',
+        'EdgeOutpaintBlurTest','KrkrLibraryStoreTest',
         'LayerProfileStoreTest','LiveUiSnapshotTest') | ForEach-Object { "com.galgame.portalvr.$_" }
     $runner = "$testPackage/androidx.test.runner.AndroidJUnitRunner"
     $result = Invoke-Device @('shell','am','instrument','-w','-e','class',($classes -join ','),$runner)

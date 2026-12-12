@@ -18,12 +18,6 @@ internal class GameplayInputGate(
         val holdSkip: Boolean = false,
     ) {
         val skipping: Boolean get() = skipToggle || holdSkip
-
-        // BG separation/AI-depth eligibility is deliberately not an input signal.
-        fun allowsGaze(enabled: Boolean, live: Boolean, hudBlocking: Boolean,
-            nativeMenuRequested: Boolean, hasBadge: Boolean): Boolean =
-            available && live && enabled && !hudBlocking && !nativeMenuRequested &&
-                !hasBadge && !skipping && activeGesture == null
     }
 
     var state = State()
